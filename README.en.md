@@ -78,8 +78,12 @@ Set `DB_PATH=./data/adsbot.db` in `.env`, then run `uv run --locked python -m ad
 
 When `READ_ONLY=true`, the bot can read account pages and reports, while all Ads write
 actions are blocked. Manual budget withdrawals require the bot to have paused the ad for
-at least 10 minutes. Deletion pauses the ad, waits 11 minutes, returns remaining budget,
-and only deletes after a successful withdrawal.
+at least 10 minutes. The pause record must identify the same account; older records without an account ID do not authorize a manual withdrawal. Deletion pauses the ad, waits 11 minutes, returns remaining budget,
+and only deletes after a successful withdrawal. Automatic retries stop five minutes before the 24-hour idempotency window ends, and uncertain outcomes require review.
+
+Each action, creation or edit draft, and deletion job is bound to the account ID recorded at creation. Review and discard old drafts without an account ID before starting again. After switching accounts, unknown actions are not replayed and deletion jobs are held for manual review. Legacy jobs without a recorded account ID also require manual review. Rotating a token for the same account does not trigger this restriction.
+
+If the initiating administrator is removed from `ADMIN_IDS`, their unknown operations are not replayed and deletion jobs are held for review. After reviewing the situation, restore the original administrator to resume the job.
 
 ## Development
 

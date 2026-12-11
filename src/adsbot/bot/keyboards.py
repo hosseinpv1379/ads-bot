@@ -191,17 +191,61 @@ def ad_detail(ad: Ad, language: str, *, is_admin: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def action_confirmation(action_id: str, language: str) -> InlineKeyboardMarkup:
+def action_confirmation(
+    action_id: str, language: str, *, allow_back: bool = False
+) -> InlineKeyboardMarkup:
     yes = "تأیید نهایی" if language == "fa" else "Confirm"
     no = "لغو" if language == "fa" else "Cancel"
-    return InlineKeyboardMarkup(
+    rows = [
         [
-            [
-                InlineKeyboardButton(yes, callback_data=f"ok:{action_id}"),
-                InlineKeyboardButton(no, callback_data=f"no:{action_id}"),
-            ]
+            InlineKeyboardButton(yes, callback_data=f"ok:{action_id}"),
+            InlineKeyboardButton(no, callback_data=f"no:{action_id}"),
         ]
-    )
+    ]
+    if allow_back:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "ویرایش پیش‌نویس" if language == "fa" else "Edit draft", callback_data="wiz:back"
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
+
+
+def created_ad_actions(
+    ad_id: int, language: str, *, ready_for_review: bool = False, source_ad_id: int | None = None
+) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                "مشاهدهٔ تبلیغ" if language == "fa" else "View ad", callback_data=f"ad:v:{ad_id}"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                _label(language, "increase"), callback_data=f"ad:x:{ad_id}:increase_budget"
+            )
+        ],
+    ]
+    if ready_for_review:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    _label(language, "submit_review"), callback_data=f"ad:x:{ad_id}:submit_review"
+                )
+            ]
+        )
+    if source_ad_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "تبلیغ اصلی" if language == "fa" else "Original ad",
+                    callback_data=f"ad:v:{source_ad_id}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(rows)
 
 
 def wizard_choices(step: str, language: str) -> InlineKeyboardMarkup:
@@ -223,6 +267,7 @@ def wizard_choices(step: str, language: str) -> InlineKeyboardMarkup:
     elif step == "placement":
         choices = [
             ("channel_post", ("پست کانال", "Channel post")),
+            ("news_feed", ("فید اخبار", "News feed")),
             ("bot_banner", ("بنر ربات", "Bot banner")),
             ("search_result", ("نتیجهٔ جست‌وجو", "Search result")),
             ("video_banner", ("بنر ویدئو", "Video banner")),
@@ -531,8 +576,18 @@ def edit_fields(ad_id: int, language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def edit_input_controls(ad_id: int, language: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
+def edit_input_controls(
+    ad_id: int, language: str, *, cpm_shortcuts: bool = False
+) -> InlineKeyboardMarkup:
+    rows = []
+    if cpm_shortcuts:
+        rows.append(
+            [
+                InlineKeyboardButton("≈ −10%", callback_data=f"edit:cpm:{ad_id}:down"),
+                InlineKeyboardButton("≈ +10%", callback_data=f"edit:cpm:{ad_id}:up"),
+            ]
+        )
+    rows.extend(
         [
             [
                 InlineKeyboardButton(
@@ -545,6 +600,7 @@ def edit_input_controls(ad_id: int, language: str) -> InlineKeyboardMarkup:
             ]
         ]
     )
+    return InlineKeyboardMarkup(rows)
 
 
 def _status_icon(status: str) -> str:

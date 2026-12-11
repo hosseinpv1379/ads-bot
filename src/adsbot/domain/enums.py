@@ -36,6 +36,7 @@ class AdStatus(StrEnum):
 
 class Placement(StrEnum):
     CHANNEL_POST = "channel_post"
+    NEWS_FEED = "news_feed"
     BOT_BANNER = "bot_banner"
     SEARCH_RESULT = "search_result"
     VIDEO_BANNER = "video_banner"

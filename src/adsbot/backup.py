@@ -3,6 +3,8 @@
 import argparse
 import os
 import sqlite3
+import tempfile
+from contextlib import closing
 from pathlib import Path
 
 
@@ -15,13 +17,21 @@ def backup_database(source: Path, destination: Path) -> None:
         raise ValueError("مسیر نسخهٔ پشتیبان باید با پایگاه داده متفاوت باشد")
     destination_path.parent.mkdir(parents=True, exist_ok=True)
     source_uri = f"{source_path.as_uri()}?mode=ro"
-    with sqlite3.connect(source_uri, uri=True, timeout=10) as source_db:
-        with sqlite3.connect(destination_path, timeout=10) as destination_db:
-            source_db.backup(destination_db)
-            result = destination_db.execute("PRAGMA quick_check").fetchone()
-            if result is None or result[0] != "ok":
-                raise sqlite3.DatabaseError("اعتبارسنجی نسخهٔ پشتیبان ناموفق بود")
-    os.chmod(destination_path, 0o600)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".adsbot-backup-", dir=destination_path.parent
+    )
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        with closing(sqlite3.connect(source_uri, uri=True, timeout=10)) as source_db:
+            with closing(sqlite3.connect(temporary_path, timeout=10)) as destination_db:
+                source_db.backup(destination_db)
+                result = destination_db.execute("PRAGMA quick_check").fetchone()
+                if result is None or result[0] != "ok":
+                    raise sqlite3.DatabaseError("اعتبارسنجی نسخهٔ پشتیبان ناموفق بود")
+        os.replace(temporary_path, destination_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def main() -> int:

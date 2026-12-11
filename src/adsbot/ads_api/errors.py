@@ -11,3 +11,9 @@ class AdsApiError(RuntimeError):
 class AdsApiUnavailable(AdsApiError):
     def __init__(self, code: str = "NETWORK_ERROR") -> None:
         super().__init__(code, retryable=True)
+
+
+class TargetResolutionError(AdsApiError):
+    def __init__(self, failures: list[tuple[str, str]]) -> None:
+        super().__init__("TARGET_RESOLVE_FAILED")
+        self.failures = failures

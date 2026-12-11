@@ -5,7 +5,7 @@ import json
 import logging
 import time
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, cast
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -25,7 +25,7 @@ from telegram.ext import (
     filters,
 )
 
-from adsbot.ads_api import AdsApiError
+from adsbot.ads_api import AdsApiError, TargetResolutionError
 from adsbot.bot.audience import (
     CATALOGS,
     FIELDS,
@@ -42,6 +42,7 @@ from adsbot.bot.keyboards import (
     ads_page,
     advanced_menu,
     back_to_menu,
+    created_ad_actions,
     edit_fields,
     edit_input_controls,
     main_menu,
@@ -71,7 +72,13 @@ from adsbot.domain.media import (
     validate_media_payload,
 )
 from adsbot.domain.models import Ad
-from adsbot.domain.money import MoneyKind, format_money, parse_decimal_input, validate_money
+from adsbot.domain.money import (
+    MoneyKind,
+    adjust_cpm,
+    format_money,
+    parse_decimal_input,
+    validate_money,
+)
 from adsbot.domain.schedule import Schedule
 from adsbot.domain.targets import AdTarget, target_from_api
 from adsbot.i18n import translate
@@ -204,13 +211,15 @@ async def new_ad(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     try:
         account = await _ads(context).account()
+        if not account.account_id or not account.account_id.strip():
+            raise AdsApiError("ACCOUNT_ID_UNKNOWN")
     except AdsApiError as error:
         await _respond(update, context, _api_error_text(language, error.code))
         return
     existing = await get_draft(_settings(context).database_path, user.id)
     if existing is None:
         await save_draft(
-            _settings(context).database_path, user.id, "title", {"currency": account.currency}
+            _settings(context).database_path, user.id, "title", {"currency": account.currency, "account_id": account.account_id}
         )
         step = "title"
     else:
@@ -224,6 +233,9 @@ async def new_ad(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if step == "preview":
             data = existing[1]
             action_id = str(data.get("action_id", ""))
+            if not action_id:
+                await _prepare_create_preview(update, context, data)
+                return
             state = await _actions(context).status(action_id, user_id=user.id)
             if state == "pending":
                 await _display_create_preview(update, context, data)
@@ -428,6 +440,7 @@ async def _prepare_create_preview(
     params.update(data.get("schedule_params", {}))
     params.update(data.get("advanced", {}))
     try:
+        await _actions(context).verify_draft_account(data.get("account_id"))
         action_id = await _actions(context).prepare_create(
             user_id=user.id,
             role=_role(context) or UserRole.VIEWER,
@@ -436,7 +449,18 @@ async def _prepare_create_preview(
         )
     except (AdsApiError, ActionRejected) as error:
         code = error.code if isinstance(error, AdsApiError) else str(error)
-        await _respond(update, context, _api_error_text(language, code), edit=edit)
+        await save_draft(_settings(context).database_path, user.id, "advanced", data)
+        advanced = data.get("advanced", {})
+        advanced = advanced if isinstance(advanced, dict) else {}
+        await _respond(
+            update,
+            context,
+            _api_error_text(language, code),
+            reply_markup=advanced_menu(
+                language, advanced.get("impression_frequency"), bool(advanced.get("show_userpic"))
+            ),
+            edit=edit,
+        )
         return
     data["action_id"] = action_id
     await save_draft(_settings(context).database_path, user.id, "preview", data)
@@ -482,7 +506,11 @@ async def _display_create_preview(
         summary += "\n\n" + translate(language, "schedule_overrides_pause_warning")
     action_id = str(data.get("action_id", ""))
     await _respond(
-        update, context, summary, reply_markup=action_confirmation(action_id, language), edit=edit
+        update,
+        context,
+        summary,
+        reply_markup=action_confirmation(action_id, language, allow_back=True),
+        edit=edit,
     )
 
 
@@ -499,6 +527,7 @@ async def _copy_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
         await _respond(update, context, translate(language, "edit_pending_exists"), edit=True)
         return
     try:
+        account_id = await _actions(context).current_account_id()
         ad = await _ads(context).ad(ad_id)
         if ad.target is None or ad.currency is None or ad.cpm is None or ad.placement is None:
             raise ActionRejected("COPY_SOURCE_INCOMPLETE")
@@ -568,6 +597,7 @@ async def _copy_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
         "promote_url": params["promote_url"],
         "text": params.get("text"),
         "currency": ad.currency,
+        "account_id": account_id,
         "website_info": website_info,
         "media_params": media_params,
         "advanced": {
@@ -622,6 +652,7 @@ async def _show_stats(
         )
         if ad_id is not None:
             text = (f"تبلیغ {ad_id}\n" if language == "fa" else f"Ad {ad_id}\n") + text
+        text += "\n" + translate(language, "stats_interval_note_5m" if interval == 300 else "stats_interval_note_daily")
         if lines:
             text += "\n\n" + "\n".join(lines[:31])
     except (AdsApiError, ValueError) as error:
@@ -701,7 +732,11 @@ async def jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         else:
             lines.append(f"{item['ad_id']} · {item['state']} · {deadline}")
-        if item["state"] == "waiting":
+        if (
+            item["state"] == "waiting"
+            and update.effective_user is not None
+            and item["user_id"] == update.effective_user.id
+        ):
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -746,6 +781,8 @@ async def settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _user_data(context).pop("budget_ad_id", None)
+    _user_data(context).pop("budget_account_id", None)
+    _user_data(context).pop("budget_kind", None)
     action_id = _user_data(context).pop("confirm_action_id", None)
     user = update.effective_user
     if action_id and user is not None:
@@ -866,6 +903,36 @@ def _display_money(value: Decimal | None, currency: str | None, kind: MoneyKind 
         return format_money(value, currency, kind)
     except ValueError:
         return f"{value} {currency}"
+
+
+def _transaction_lines(rows: list[dict[str, Any]], language: str, timezone: str) -> str:
+    if not rows:
+        return translate(language, "transactions_empty")
+    lines: list[str] = []
+    for row in rows:
+        try:
+            date = datetime.fromtimestamp(int(row["date"]), ZoneInfo(timezone)).strftime("%Y-%m-%d %H:%M")
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            date = "—"
+        currency = row.get("currency")
+        raw_amount = str(row.get("amount", ""))
+        try:
+            amount = Decimal(raw_amount)
+            if not amount.is_finite() or amount.adjusted() > 24 or len(raw_amount) > 32 or not isinstance(currency, str) or currency not in {"EUR", "TON", "XTR"}:
+                raise ValueError("Invalid amount")
+            amount_text = format_money(amount, currency, "transfer")
+        except (InvalidOperation, ValueError):
+            amount_text = "—"
+        peer = row.get("peer")
+        peer_type = peer.get("type") if isinstance(peer, dict) else None
+        if not isinstance(peer_type, str) or peer_type not in {"account", "views"}:
+            peer_type = "other"
+        label = translate(language, f"transaction_peer_{peer_type}")
+        views = peer.get("views") if isinstance(peer, dict) else None
+        if peer_type == "views" and isinstance(views, int) and not isinstance(views, bool) and 0 <= views < 10**18:
+            label += f" ({views})"
+        lines.append(f"{date} · {label} · {amount_text}")
+    return "\n".join(lines)
 
 
 def _target_summary(target: dict[str, Any] | None) -> str:
@@ -990,7 +1057,14 @@ async def _begin_action(
         await _respond(update, context, translate(language, "read_only"), edit=True)
         return
     if kind in {"increase_budget", "decrease_budget"}:
+        try:
+            account_id = await _actions(context).current_account_id()
+        except AdsApiError as error:
+            await _respond(update, context, _api_error_text(language, error.code), edit=True)
+            return
         _user_data(context)["budget_ad_id"] = ad_id
+        _user_data(context)["budget_account_id"] = account_id
+        _user_data(context)["budget_kind"] = kind
         label = translate(language, "budget_amount_prompt")
         await _respond(update, context, label, edit=True)
         return
@@ -1031,6 +1105,7 @@ async def _receive_budget(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     raw = update.effective_message.text if update.effective_message else ""
     try:
         amount = parse_decimal_input(raw or "")
+        await _actions(context).verify_draft_account(_user_data(context).get("budget_account_id"))
         ad = await _ads(context).ad(int(ad_id))
         action_kind = _user_data(context).get("budget_kind", "increase_budget")
         action_id = await _actions(context).prepare(
@@ -1046,10 +1121,11 @@ async def _receive_budget(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             update,
             context,
             "invalid_amount" if isinstance(error, ValueError) else "action_error",
-            detail=code,
+            detail=code if isinstance(error, ValueError) else _translate_api_code(language, code),
         )
         return True
     _user_data(context).pop("budget_ad_id", None)
+    _user_data(context).pop("budget_account_id", None)
     _user_data(context).pop("budget_kind", None)
     _user_data(context)["confirm_action_id"] = action_id
     amount_text = format_money(amount, ad.currency or "EUR", "transfer")
@@ -1151,6 +1227,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if data.startswith("lf:") or data.startswith("lo:"):
         parts = data.split(":", 2)
         try:
+            if len(parts) != 3:
+                raise ValueError("unsupported list option")
             if parts[0] == "lf" and parts[1] in {"all", "active", "stopped", "review", "declined"}:
                 _user_data(context)["ads_filter"] = parts[1]
             elif parts[0] == "lo" and parts[1] in {"recent", "spent", "ctr"}:
@@ -1212,6 +1290,43 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     update, context, _api_error_text(language, "AD_ID_INVALID"), edit=True
                 )
         return
+    if data.startswith("edit:cpm:"):
+        parts = data.split(":")
+        user = update.effective_user
+        if (
+            user is None
+            or _role(context) is not UserRole.ADMIN
+            or len(parts) != 4
+            or parts[3] not in {"up", "down"}
+            or not parts[2].isdecimal()
+        ):
+            return
+        stored = await get_draft(_settings(context).database_path, user.id)
+        if (
+            stored is None
+            or stored[0] != "edit_input"
+            or stored[1].get("field") != "cpm"
+            or stored[1].get("ad_id") != int(parts[2])
+        ):
+            await _respond(update, context, translate(language, "wizard_expired"), edit=True)
+            return
+        try:
+            amount = adjust_cpm(
+                parse_decimal_input(str(stored[1]["before"])),
+                str(stored[1]["currency"]),
+                increase=parts[3] == "up",
+            )
+        except ValueError as error:
+            await _respond(
+                update,
+                context,
+                translate(language, "wizard_invalid", detail=str(error)),
+                reply_markup=edit_input_controls(int(parts[2]), language, cpm_shortcuts=True),
+                edit=True,
+            )
+            return
+        await _prepare_edit_preview(update, context, stored[1], "cpm", amount, edit=True)
+        return
     if data == "edit:cancel":
         user = update.effective_user
         if user is not None:
@@ -1222,7 +1337,6 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         parts = data.split(":")
         if len(parts) == 4:
             try:
-                _user_data(context)["budget_kind"] = parts[3]
                 await _begin_action(update, context, int(parts[2]), parts[3])
             except ValueError:
                 await _respond(
@@ -1258,23 +1372,38 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if len(parts) == 4:
             try:
                 ad_id = int(parts[2])
-                offset = int(parts[3])
-                rows = await _ads(context).ad_transactions(ad_id, offset=offset, limit=20)
+                page = int(parts[3])
+                if ad_id <= 0 or page < 0:
+                    raise ValueError("Invalid transaction page")
+                histories = _user_data(context).setdefault("transaction_cursors", {})
+                if page == 0:
+                    histories[str(ad_id)] = [0]
+                cursors = histories.get(str(ad_id), [])
+                if page >= len(cursors):
+                    raise ValueError("Expired transaction page")
+                rows, next_offset = await _ads(context).ad_transactions(
+                    ad_id, offset=cursors[page], limit=20
+                )
+                if next_offset is not None:
+                    if next_offset in [str(cursor) for cursor in cursors[: page + 1]]:
+                        raise AdsApiError("PAGINATION_LOOP")
+                    histories[str(ad_id)] = cursors[: page + 1] + [next_offset]
                 text = translate(
                     language,
                     "ad_transactions_raw",
-                    data=json.dumps(rows, ensure_ascii=False, default=str)[:3000],
+                    data=_transaction_lines(rows, language, _settings(context).tz),
+                    timezone=_settings(context).tz,
                 )
                 controls: list[InlineKeyboardButton] = []
-                if offset > 0:
+                if page > 0:
                     controls.append(
                         InlineKeyboardButton(
-                            "‹", callback_data=f"ad:tx:{ad_id}:{max(0, offset - 20)}"
+                            "‹", callback_data=f"ad:tx:{ad_id}:{page - 1}"
                         )
                     )
-                if len(rows) == 20:
+                if next_offset is not None:
                     controls.append(
-                        InlineKeyboardButton("›", callback_data=f"ad:tx:{ad_id}:{offset + 20}")
+                        InlineKeyboardButton("›", callback_data=f"ad:tx:{ad_id}:{page + 1}")
                     )
                 navigation = [controls] if controls else []
                 navigation.append(
@@ -1355,12 +1484,32 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             _ads(context).invalidate()
             if (is_create or is_edit) and result == "done":
                 success_key = "create_done" if is_create else "edit_done"
-                await _respond(update, context, translate(language, success_key), edit=True)
+                markup = None
+                message = translate(language, success_key)
+                if is_create:
+                    created_id = await _actions(context).created_ad_id(action_id, user_id=user.id)
+                    if created_id is not None:
+                        try:
+                            created = await _ads(context).ad(created_id)
+                            ready = created.status == "ready_for_review"
+                        except AdsApiError:
+                            ready = False
+                        source = draft[1].get("source_ad_id") if draft is not None else None
+                        markup = created_ad_actions(
+                            created_id,
+                            language,
+                            ready_for_review=ready,
+                            source_ad_id=source if isinstance(source, int) else None,
+                        )
+                        message += f"\nID: {created_id}"
+                await _respond(update, context, message, reply_markup=markup, edit=True)
             else:
+                result_kind, _, result_code = result.partition(":")
+                detail = _translate_api_code(language, result_code) if result_code else result
                 await _respond(
                     update,
                     context,
-                    translate(language, f"action_result_{result.split(':', 1)[0]}", detail=result),
+                    translate(language, f"action_result_{result_kind}", detail=detail),
                     edit=True,
                 )
         except (AdsApiError, ActionRejected) as error:
@@ -1634,7 +1783,13 @@ async def wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         return
     if data.startswith("wiz:place:") and step == "placement":
         placement = data.rsplit(":", 1)[1]
-        if placement not in {"channel_post", "bot_banner", "search_result", "video_banner"}:
+        if placement not in {
+            "channel_post",
+            "news_feed",
+            "bot_banner",
+            "search_result",
+            "video_banner",
+        }:
             await _respond(update, context, translate(language, "wizard_expired"), edit=True)
             return
         values["placement"] = placement
@@ -1907,6 +2062,15 @@ async def _receive_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return True
     try:
         next_step = await _apply_wizard_value(step, raw, data, context)
+    except TargetResolutionError as error:
+        await _show_resolution_errors(
+            update,
+            context,
+            error,
+            reply_markup=audience_menu(_audience_work(data), language),
+            edit=False,
+        )
+        return True
     except (ValueError, ValidationError, json.JSONDecodeError, AdsApiError) as error:
         detail = error.code if isinstance(error, AdsApiError) else str(error)
         await _respond(update, context, translate(language, "wizard_invalid", detail=detail))
@@ -1951,6 +2115,11 @@ async def _audience_callback(
             validated = cast(AdTarget, TypeAdapter(cast(Any, AdTarget)).validate_python(target))
             normalized = validated.model_dump(mode="json")
             await _resolve_target_usernames(normalized, context)
+        except TargetResolutionError as error:
+            await _show_resolution_errors(
+                update, context, error, reply_markup=audience_menu(target, language), edit=True
+            )
+            return
         except (ValueError, ValidationError, AdsApiError) as error:
             detail = error.code if isinstance(error, AdsApiError) else str(error)
             await _respond(
@@ -2100,6 +2269,40 @@ async def _audience_callback(
     await _show_audience_catalog(update, context, data)
 
 
+async def _show_resolution_errors(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    error: TargetResolutionError,
+    *,
+    reply_markup: InlineKeyboardMarkup,
+    edit: bool,
+) -> None:
+    language = _language(context)
+    lines = [f"{name[:60]}: {code}" for name, code in error.failures]
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        if current and len(current) + len(line) + 1 > 3000:
+            chunks.append(current)
+            current = ""
+        current += ("\n" if current else "") + line
+    if current:
+        chunks.append(current)
+    if not chunks:
+        chunks = ["TARGET_RESOLVE_FAILED"]
+    await _respond(
+        update,
+        context,
+        translate(language, "wizard_invalid", detail=chunks[0]),
+        reply_markup=reply_markup,
+        edit=edit,
+    )
+    message = update.effective_message
+    if message is not None:
+        for chunk in chunks[1:]:
+            await message.reply_text(chunk)
+
+
 async def _show_audience_catalog(
     update: Update, context: ContextTypes.DEFAULT_TYPE, data: dict[str, Any], *, edit: bool = True
 ) -> None:
@@ -2163,6 +2366,7 @@ async def _begin_edit(
         await _respond(update, context, translate(language, "delete_pending_exists"), edit=True)
         return
     try:
+        account_id = await _actions(context).current_account_id()
         ad = await _ads(context).ad(ad_id)
     except AdsApiError as error:
         await _respond(update, context, _api_error_text(language, error.code), edit=True)
@@ -2187,6 +2391,7 @@ async def _begin_edit(
     )
     data = {
         "ad_id": ad_id,
+        "account_id": account_id,
         "field": field,
         "before": before_text,
         "expected_hash": editable_hash(ad),
@@ -2209,7 +2414,13 @@ async def _begin_edit(
     elif field == "button":
         prompt += "\nsubscribe / view / read / learn_more / download / open / sign_up / buy / order / play / try / leave_request / -"
     await _respond(
-        update, context, prompt, reply_markup=edit_input_controls(ad_id, language), edit=True
+        update,
+        context,
+        prompt,
+        reply_markup=edit_input_controls(
+            ad_id, language, cpm_shortcuts=field == "cpm" and isinstance(before, Decimal)
+        ),
+        edit=True,
     )
 
 
@@ -2249,12 +2460,15 @@ async def _prepare_edit_preview(
     values: dict[str, Any],
     field: str,
     value: Any,
+    *,
+    edit: bool = False,
 ) -> None:
     user = update.effective_user
     if user is None:
         return
     language = _language(context)
     try:
+        await _actions(context).verify_draft_account(values.get("account_id"))
         changes: dict[str, Any] = {field: value}
         ad = await _ads(context).ad(int(str(values["ad_id"])))
         action_id = await _actions(context).prepare_edit(
@@ -2266,7 +2480,15 @@ async def _prepare_edit_preview(
         )
     except (ValueError, AdsApiError, ActionRejected) as error:
         code = error.code if isinstance(error, AdsApiError) else str(error)
-        await _reply(update, context, "wizard_invalid", detail=_translate_api_code(language, code))
+        await _respond(
+            update,
+            context,
+            translate(language, "wizard_invalid", detail=_translate_api_code(language, code)),
+            reply_markup=edit_input_controls(
+                int(str(values["ad_id"])), language, cpm_shortcuts=field == "cpm"
+            ),
+            edit=edit,
+        )
         return
     after_value = changes[field]
     after_text = format(after_value, "f") if isinstance(after_value, Decimal) else str(after_value)
@@ -2289,7 +2511,9 @@ async def _prepare_edit_preview(
         after=after_text,
         warning=warning,
     )
-    await _respond(update, context, text, reply_markup=action_confirmation(action_id, language))
+    await _respond(
+        update, context, text, reply_markup=action_confirmation(action_id, language), edit=edit
+    )
 
 
 def _parse_edit_value(
@@ -2363,6 +2587,7 @@ async def _begin_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_i
         await _respond(update, context, translate(language, "delete_pending_exists"), edit=True)
         return
     try:
+        account_id = await _actions(context).current_account_id()
         ad = await _ads(context).ad(ad_id)
     except AdsApiError as error:
         await _respond(update, context, _api_error_text(language, error.code), edit=True)
@@ -2371,7 +2596,7 @@ async def _begin_delete(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_i
         _settings(context).database_path,
         user.id,
         "delete_confirm",
-        {"ad_id": ad_id, "title": ad.title},
+        {"ad_id": ad_id, "title": ad.title, "account_id": account_id},
     )
     remaining = (
         format_money(ad.remaining_budget, ad.currency)
@@ -2397,6 +2622,7 @@ async def _receive_delete(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _reply(update, context, "delete_id_mismatch")
         return True
     try:
+        await _actions(context).verify_draft_account(stored[1].get("account_id"))
         ad = await _ads(context).ad(ad_id)
         job_id = await _actions(context).confirm_delete(
             user_id=user.id,
@@ -2641,6 +2867,7 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
             )
             return
     try:
+        await _actions(context).verify_draft_account(stored[1].get("account_id"))
         telegram_file = await context.bot.get_file(document.file_id)
         buffer = io.BytesIO()
         await telegram_file.download_to_memory(buffer)
@@ -2746,6 +2973,12 @@ def _translate_api_code(language: str, code: str) -> str:
         "ACCESS_TOKEN_REQUIRED",
         "ACCESS_TOKEN_INVALID",
         "NOT_ENOUGH_BUDGET",
+        "ACCOUNT_DATA_INVALID",
+        "ACCOUNT_CURRENCY_MISMATCH",
+        "ACCOUNT_CHECK_UNAVAILABLE",
+        "ACCOUNT_ID_UNKNOWN",
+        "ACCOUNT_BINDING_MISSING",
+        "ACCOUNT_CHANGED",
         "READ_ONLY",
         "ADMIN_REQUIRED",
         "ACTION_EXPIRED",

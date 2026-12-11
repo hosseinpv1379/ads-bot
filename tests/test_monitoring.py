@@ -28,6 +28,7 @@ from adsbot.services.monitoring import daily_report, watch_ads
 
 class Client:
     def __init__(self) -> None:
+        self.account_id = "account-1"
         self.ad = {
             "ad_id": 1,
             "title": "Demo",
@@ -38,6 +39,9 @@ class Client:
 
     async def get_ads_list(self, **_: object) -> dict:
         return {"ads": [self.ad]}
+
+    async def get_current_account(self) -> dict:
+        return {"account_id": self.account_id, "currency": "EUR", "remaining_budget": "10", "spent_budget": "0", "ads_budget": "0"}
 
 
 @pytest.mark.asyncio
@@ -148,3 +152,65 @@ async def test_authorization_rejects_groups_and_unknown_users_without_reply(
     )
     await authorize_update(update, context)
     assert context.user_data["role"] == "viewer" and sync.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_alert_snapshots_do_not_cross_accounts(tmp_path: Path) -> None:
+    db = tmp_path / "bot.db"
+    await initialize_database(db)
+    settings = Settings(bot_token="123:fake", admin_ids="10", database_path=db)
+    client = Client()
+    service = AdsService(client)
+    assert [event["kind"] for event in await watch_ads(settings, service)] == ["low_budget"]
+    client.account_id = "account-2"
+    client.ad.update(status="active", remaining_budget="3")
+    events = await watch_ads(settings, service)
+    assert [event["kind"] for event in events] == ["low_budget"]
+    assert await watch_ads(settings, service) == []
+    async with connect(db) as connection:
+        row = await (await connection.execute("SELECT account_id,status FROM ad_snapshots WHERE ad_id=1")).fetchone()
+    assert row["account_id"] == "account-2" and row["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_alert_monitor_requires_account_identity(tmp_path: Path) -> None:
+    db = tmp_path / "bot.db"
+    await initialize_database(db)
+    settings = Settings(bot_token="123:fake", admin_ids="10", database_path=db)
+    client = Client()
+    client.account_id = ""
+    with pytest.raises(AdsApiError, match="ACCOUNT_ID_UNKNOWN"):
+        await watch_ads(settings, AdsService(client))
+
+
+@pytest.mark.asyncio
+async def test_legacy_snapshot_without_account_is_not_a_status_change(tmp_path: Path) -> None:
+    db = tmp_path / "bot.db"
+    await initialize_database(db)
+    settings = Settings(bot_token="123:fake", admin_ids="10", database_path=db)
+    async with connect(db) as connection:
+        await connection.execute(
+            "INSERT INTO ad_snapshots(ad_id,status,remaining_budget,last_alert,seen_at) VALUES(1,'declined','9','status:declined|ok',1)"
+        )
+        await connection.commit()
+    client = Client()
+    client.ad.update(status="active", remaining_budget="9")
+    assert await watch_ads(settings, AdsService(client)) == []
+
+
+@pytest.mark.asyncio
+async def test_alert_messages_render_transitions_and_budget(tmp_path: Path) -> None:
+    db = tmp_path / "bot.db"
+    await initialize_database(db)
+    await upsert_user(db, 10, UserRole.ADMIN, "en")
+    settings = Settings(bot_token="123:fake", admin_ids="10", database_path=db)
+    client = Client()
+    bot = SimpleNamespace(send_message=AsyncMock())
+    app = SimpleNamespace(bot_data={"settings": settings, "ads_service": AdsService(client)}, bot=bot)
+    await run_watch_ads(SimpleNamespace(application=app))
+    first = bot.send_message.await_args.kwargs["text"]
+    assert "Demo" in first and "3 EUR" in first and "low budget" in first
+    client.ad.update(status="active", remaining_budget="9")
+    await run_watch_ads(SimpleNamespace(application=app))
+    second = bot.send_message.await_args.kwargs["text"]
+    assert "Demo" in second and "→" in second and "alert_status" not in second

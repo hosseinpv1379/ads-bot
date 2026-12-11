@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Literal
 
 MoneyKind = Literal["cpm", "budget", "transfer", "amount"]
@@ -81,3 +81,16 @@ def currency_rules(currency: str) -> CurrencyRules:
 def format_money(amount: Decimal, currency: str, kind: MoneyKind = "amount") -> str:
     places = currency_rules(currency).places_for(kind)
     return f"{amount:.{places}f} {currency.upper()}"
+
+
+def adjust_cpm(amount: Decimal, currency: str, *, increase: bool) -> Decimal:
+    """Approximate a 10% adjustment at the currency's CPM precision."""
+    validate_money(amount, currency, "cpm")
+    quantum = Decimal(1).scaleb(-currency_rules(currency).cpm_places)
+    adjusted = (amount * (Decimal("1.1") if increase else Decimal("0.9"))).quantize(
+        quantum, rounding=ROUND_HALF_UP
+    )
+    validate_money(adjusted, currency, "cpm")
+    if adjusted == amount:
+        raise ValueError("Adjustment is smaller than the currency precision")
+    return adjusted

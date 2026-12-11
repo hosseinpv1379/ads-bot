@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from adsbot.ads_api import AdsApiError
 from adsbot.config import Settings
 from adsbot.db.store import connect
 from adsbot.domain.money import format_money
@@ -15,16 +16,21 @@ from adsbot.services.stats import summarize_stats
 
 
 async def watch_ads(settings: Settings, service: AdsService) -> list[dict[str, Any]]:
+    account_id = (await service.account()).account_id
+    if not account_id or not account_id.strip():
+        raise AdsApiError("ACCOUNT_ID_UNKNOWN")
     ads = await service.list_ads(refresh=True)
     events: list[dict[str, Any]] = []
     now = int(time.time())
     async with connect(settings.database_path) as db:
         for ad in ads:
             cursor = await db.execute(
-                "SELECT status,remaining_budget,last_alert FROM ad_snapshots WHERE ad_id=?",
+                "SELECT status,remaining_budget,last_alert,account_id FROM ad_snapshots WHERE ad_id=?",
                 (ad.ad_id,),
             )
             previous = await cursor.fetchone()
+            if previous is not None and previous["account_id"] != account_id:
+                previous = None
             remaining = (
                 format(ad.remaining_budget, "f") if ad.remaining_budget is not None else None
             )
@@ -59,10 +65,10 @@ async def watch_ads(settings: Settings, service: AdsService) -> list[dict[str, A
                 )
             marker = f"status:{ad.status}|{'low' if low_now else 'ok'}"
             await db.execute(
-                "INSERT INTO ad_snapshots(ad_id,status,remaining_budget,last_alert,seen_at) "
-                "VALUES(?,?,?,?,?) ON CONFLICT(ad_id) DO UPDATE SET status=excluded.status, "
-                "remaining_budget=excluded.remaining_budget,last_alert=excluded.last_alert,seen_at=excluded.seen_at",
-                (ad.ad_id, ad.status, remaining, marker, now),
+                "INSERT INTO ad_snapshots(ad_id,status,remaining_budget,last_alert,seen_at,account_id) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(ad_id) DO UPDATE SET status=excluded.status, "
+                "remaining_budget=excluded.remaining_budget,last_alert=excluded.last_alert,seen_at=excluded.seen_at,account_id=excluded.account_id",
+                (ad.ad_id, ad.status, remaining, marker, now, account_id),
             )
         await db.commit()
     return events

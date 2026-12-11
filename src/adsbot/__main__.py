@@ -5,6 +5,7 @@ from datetime import time as clock_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 from telegram.ext import Application, ApplicationBuilder, ContextTypes
 from telegram.request import HTTPXRequest
@@ -14,7 +15,7 @@ from adsbot.bot.commands import sync_command_menu
 from adsbot.bot.handlers import register_handlers
 from adsbot.config import Settings
 from adsbot.db.store import get_user_language, initialize_database
-from adsbot.diagnostics import traceback_frames
+from adsbot.diagnostics import install_secret_filter, traceback_frames
 from adsbot.i18n import translate
 from adsbot.services.actions import ActionService
 from adsbot.services.ads import AdsService
@@ -166,12 +167,32 @@ async def notify_reconciled(
             "done": "action_reconciled_done",
             "failed": "action_reconcile_failed",
         }.get(state, "action_reconcile_unknown")
+        if state == "unknown" and item.get("error") in {
+            "ACCOUNT_CHANGED", "ACCOUNT_BINDING_MISSING", "ACCOUNT_ID_UNKNOWN"
+        }:
+            key = "action_reconcile_account"
+        elif state == "unknown" and item.get("error") == "IDEMPOTENT_PARAM_MISMATCH":
+            key = "action_reconcile_key_mismatch"
+        ad_id = item.get("ad_id")
+        markup = None
+        if state == "done" and isinstance(ad_id, int) and not isinstance(ad_id, bool) and ad_id > 0:
+            markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "مشاهدهٔ تبلیغ" if language == "fa" else "View ad",
+                            callback_data=f"ad:v:{ad_id}",
+                        )
+                    ]
+                ]
+            )
         try:
             await application.bot.send_message(
                 chat_id=user_id,
                 text=translate(
                     language, key, action_id=item["action_id"], error=item.get("error", "")
                 ),
+                reply_markup=markup,
             )
         except TelegramError:
             logging.getLogger(__name__).warning("ارسال اعلان بازیابی عملیات انجام نشد")
@@ -273,6 +294,7 @@ def main() -> None:
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    install_secret_filter(settings)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("telegram").setLevel(logging.WARNING)

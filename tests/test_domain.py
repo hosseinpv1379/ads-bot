@@ -14,7 +14,7 @@ from adsbot.domain.models import (
     DeclineReason,
     Media,
 )
-from adsbot.domain.money import parse_decimal_input, validate_money
+from adsbot.domain.money import adjust_cpm, parse_decimal_input, validate_money
 from adsbot.domain.schedule import Schedule
 from adsbot.domain.targets import AdTarget, BotsTarget, ChannelsTarget, SearchTarget, UsersTarget
 
@@ -26,6 +26,14 @@ def test_money_parses_persian_digits_and_checks_precision() -> None:
         validate_money(Decimal("1.001"), "EUR", "cpm")
     with pytest.raises(ValueError):
         validate_money(Decimal("1.5"), "XTR", "budget")
+
+
+def test_cpm_shortcuts_round_at_account_precision() -> None:
+    assert adjust_cpm(Decimal("1.25"), "EUR", increase=True) == Decimal("1.38")
+    assert adjust_cpm(Decimal("1.25"), "EUR", increase=False) == Decimal("1.13")
+    assert adjust_cpm(Decimal("10"), "XTR", increase=True) == Decimal("11")
+    with pytest.raises(ValueError, match="precision"):
+        adjust_cpm(Decimal("1"), "XTR", increase=True)
 
 
 def test_target_models_enforce_published_caps() -> None:
@@ -65,7 +73,11 @@ def test_ad_ctr_is_empty_when_views_are_zero() -> None:
 
 
 def test_response_models_accept_optional_fields_and_unknown_statuses() -> None:
-    account = Account.model_validate({"currency": "EUR", "remaining_budget": "3.25"})
+    account = Account.model_validate(
+        {"currency": "EUR", "remaining_budget": "3.25", "spent_budget": "0", "ads_budget": "0"}
+    )
+    with pytest.raises(ValidationError):
+        Account.model_validate({"currency": "EUR"})
     assert account.remaining_budget == Decimal("3.25")
     assert AdPage.model_validate({"ads": []}).ads == []
     assert AdSchedule.model_validate({"week_hours_mask": [0] * 7}).timezone is None

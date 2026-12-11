@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from adsbot.ads_api import AdsApiClient, AdsApiError
+from adsbot.ads_api import AdsApiClient, AdsApiError, TargetResolutionError
 from adsbot.domain.models import Account, Ad
 
 
@@ -16,12 +16,20 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     raise AdsApiError("INVALID_RESPONSE")
 
 
+def _stats_rows(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, Mapping):
+        value = value.get("items", value.get("stats"))
+    if not isinstance(value, list) or any(not isinstance(item, Mapping) for item in value):
+        raise AdsApiError("INVALID_STATS_DATA")
+    return [dict(item) for item in value]
+
+
 def _ads_payload(value: Any) -> tuple[list[Ad], int | str | None, int | None]:
     if isinstance(value, list):
         raw_ads, next_offset, total_count = value, None, None
     else:
         payload = _mapping(value)
-        raw_ads = payload.get("ads", payload.get("items", []))
+        raw_ads = payload.get("ads", payload.get("items"))
         next_offset = payload.get("next_offset")
         total_count = payload.get("total_count")
     if not isinstance(raw_ads, list):
@@ -65,9 +73,9 @@ class AdsService:
             )
             page_ads, next_offset, _ = _ads_payload(page_value)
             ads.extend(page_ads)
+            if next_offset is not None and not isinstance(next_offset, str):
+                raise AdsApiError("INVALID_AD_LIST")
             if next_offset:
-                if not isinstance(next_offset, str):
-                    raise AdsApiError("INVALID_AD_LIST")
                 if next_offset == offset or next_offset in seen_offsets:
                     raise AdsApiError("PAGINATION_LOOP")
                 seen_offsets.add(next_offset)
@@ -86,7 +94,12 @@ class AdsService:
             item: Any = value[0]
         elif isinstance(value, Mapping):
             raw_ads = value.get("ads", value.get("items"))
-            item = raw_ads[0] if isinstance(raw_ads, list) and raw_ads else value
+            if isinstance(raw_ads, list):
+                if not raw_ads:
+                    raise AdsApiError("AD_NOT_FOUND")
+                item = raw_ads[0]
+            else:
+                item = value
         else:
             raise AdsApiError("AD_NOT_FOUND")
         try:
@@ -100,38 +113,31 @@ class AdsService:
     async def account_stats(
         self, from_time: int, to_time: int, interval: int
     ) -> list[dict[str, Any]]:
-        value = await self.client.get_account_stats(from_time, to_time, interval)
-        if isinstance(value, list):
-            return [dict(item) for item in value if isinstance(item, Mapping)]
-        if isinstance(value, Mapping):
-            rows = value.get("items", value.get("stats", []))
-            if isinstance(rows, list):
-                return [dict(item) for item in rows if isinstance(item, Mapping)]
-        raise AdsApiError("INVALID_STATS_DATA")
+        return _stats_rows(await self.client.get_account_stats(from_time, to_time, interval))
 
     async def ad_stats(
         self, ad_id: int, from_time: int, to_time: int, interval: int
     ) -> list[dict[str, Any]]:
-        value = await self.client.get_ad_stats(ad_id, from_time, to_time, interval)
-        if isinstance(value, list):
-            return [dict(item) for item in value if isinstance(item, Mapping)]
-        if isinstance(value, Mapping):
-            rows = value.get("items", value.get("stats", []))
-            if isinstance(rows, list):
-                return [dict(item) for item in rows if isinstance(item, Mapping)]
-        raise AdsApiError("INVALID_STATS_DATA")
+        return _stats_rows(await self.client.get_ad_stats(ad_id, from_time, to_time, interval))
 
     async def ad_transactions(
         self, ad_id: int, *, offset: int | str = 0, limit: int = 20
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], str | None]:
         value = await self.client.get_ad_transactions_list(ad_id, offset=offset, limit=limit)
         if isinstance(value, list):
-            return [dict(item) for item in value if isinstance(item, Mapping)]
-        if isinstance(value, Mapping):
-            rows = value.get("transactions", value.get("items", []))
-            if isinstance(rows, list):
-                return [dict(item) for item in rows if isinstance(item, Mapping)]
-        raise AdsApiError("INVALID_TRANSACTION_DATA")
+            rows, next_offset = value, None
+        elif isinstance(value, Mapping):
+            rows = value.get("transactions", value.get("items"))
+            next_offset = value.get("next_offset")
+        else:
+            raise AdsApiError("INVALID_TRANSACTION_DATA")
+        if not isinstance(rows, list) or len(rows) > limit or any(not isinstance(item, Mapping) for item in rows):
+            raise AdsApiError("INVALID_TRANSACTION_DATA")
+        if next_offset is not None and (not isinstance(next_offset, str) or not next_offset):
+            raise AdsApiError("INVALID_TRANSACTION_DATA")
+        if next_offset is not None and next_offset == str(offset):
+            raise AdsApiError("PAGINATION_LOOP")
+        return [dict(item) for item in rows], next_offset
 
     async def target_catalog(self, kind: str) -> list[dict[str, Any]]:
         methods = {
@@ -188,6 +194,8 @@ class AdsService:
         raise AdsApiError("TOO_MANY_LOCATIONS_REFINE_QUERY")
 
     async def resolve_target_usernames(self, target: dict[str, Any]) -> None:
+        updates: dict[str, list[Any]] = {}
+        failures: list[tuple[str, str]] = []
         for field, method, parameter, result_key in (
             ("channel_ids", "getTargetChannel", "channel_id", "channel_id"),
             ("exclude_channel_ids", "getTargetChannel", "channel_id", "channel_id"),
@@ -202,10 +210,21 @@ class AdsService:
                     params: dict[str, Any] = {parameter: item}
                     if field == "exclude_channel_ids":
                         params["for_excluding"] = True
-                    result = await self.client.call(method, params)
-                    if not isinstance(result, Mapping) or result.get(result_key) is None:
-                        raise AdsApiError("TARGET_RESOLVE_FAILED")
-                    resolved.append(result[result_key])
+                    try:
+                        result = await self.client.call(method, params)
+                    except AdsApiError as error:
+                        if error.code not in {"CHANNEL_ID_UNKNOWN", "BOT_ID_UNKNOWN"}:
+                            raise
+                        failures.append((item, error.code))
+                        continue
+                    identifier = result.get(result_key) if isinstance(result, Mapping) else None
+                    if isinstance(identifier, bool) or not isinstance(identifier, int):
+                        failures.append((item, "TARGET_RESOLVE_FAILED"))
+                        continue
+                    resolved.append(identifier)
                 else:
                     resolved.append(item)
-            target[field] = resolved
+            updates[field] = resolved
+        if failures:
+            raise TargetResolutionError(failures)
+        target.update(updates)

@@ -14,9 +14,9 @@ class Account(DomainModel):
     account_id: str | None = None
     title: str | None = None
     currency: str
-    spent_budget: Decimal = Decimal("0")
-    remaining_budget: Decimal = Decimal("0")
-    ads_budget: Decimal = Decimal("0")
+    spent_budget: Decimal
+    remaining_budget: Decimal
+    ads_budget: Decimal
 
 
 class DeclineReason(DomainModel):

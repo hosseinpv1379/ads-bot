@@ -348,3 +348,38 @@ async def test_remote_disconnect_during_delete_is_unknown() -> None:
         with pytest.raises(AdsApiUnavailable, match="REMOTEPROTOCOLERROR"):
             await AdsApiClient("token", client=session).call("deleteAd", {"ad_id": 1})
     assert calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [{}, {"ads": None}, {"ads": [], "next_offset": 0}, {"ads": [{"title": "missing id"}]}])
+async def test_malformed_ad_page_is_not_cached_as_empty(result: object) -> None:
+    class Client:
+        async def get_ads_list(self, **kwargs: object) -> object:
+            return result
+    service = AdsService(Client())  # type: ignore[arg-type]
+    with pytest.raises(AdsApiError, match="INVALID_AD_LIST|INVALID_AD_DATA"):
+        await service.list_ads()
+    assert service._ads_cache is None
+
+
+@pytest.mark.asyncio
+async def test_ads_and_location_pagination_loop_is_rejected() -> None:
+    class Client:
+        async def get_ads_list(self, **kwargs: object) -> dict:
+            return {"ads": [], "next_offset": "same"}
+        async def call(self, method: str, params: dict) -> dict:
+            return {"locations": [], "next_offset": "same"}
+    service = AdsService(Client())  # type: ignore[arg-type]
+    with pytest.raises(AdsApiError, match="PAGINATION_LOOP"):
+        await service.list_ads()
+    with pytest.raises(AdsApiError, match="PAGINATION_LOOP"):
+        await service.target_locations("IR", "Tehran")
+
+
+@pytest.mark.asyncio
+async def test_ad_lookup_reports_empty_page_as_not_found() -> None:
+    class Client:
+        async def get_ads_by_id(self, ids: list[int], **kwargs: object) -> dict:
+            return {"ads": []}
+    with pytest.raises(AdsApiError, match="AD_NOT_FOUND"):
+        await AdsService(Client()).ad(44)  # type: ignore[arg-type]

@@ -1,5 +1,6 @@
 """تأیید یک‌بارمصرف، سقف‌ها و ثبت audit برای همهٔ تغییرات Ads."""
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -22,6 +23,8 @@ from adsbot.domain.money import validate_money
 from adsbot.domain.schedule import Schedule
 from adsbot.domain.targets import target_from_api
 
+_KEY_REPLAY_WINDOW = 86400 - 300
+
 
 class ActionRejected(RuntimeError):
     """درخواست تغییر به علت نقش، وضعیت یا سقف‌ها رد شد."""
@@ -39,6 +42,7 @@ class ActionService:
     def __init__(self, settings: Settings, client: AdsApiClient) -> None:
         self.settings = settings
         self.client = client
+        self._deletion_lock = asyncio.Lock()
 
     async def prepare(
         self,
@@ -72,39 +76,33 @@ class ActionService:
             if amount > self.settings.max_ad_budget:
                 raise ActionRejected("MAX_AD_BUDGET")
             payload["amount"] = _decimal_text(amount)
+            payload["currency"] = ad.currency
             idempotency_key = str(uuid.uuid4())
             if kind == "increase_budget":
                 if amount > self.settings.max_daily_topup:
                     raise ActionRejected("MAX_DAILY_TOPUP")
-                account = await self.client.get_current_account()
-                balance = account.get("remaining_budget") if isinstance(account, dict) else None
-                if balance is not None and Decimal(str(balance)) < amount:
-                    raise ActionRejected("NOT_ENOUGH_BUDGET")
+                await self._check_account_balance(ad.currency, amount)
             else:
                 if ad.is_paused is not True and ad.status != "stopped":
                     raise ActionRejected("AD_MUST_BE_INACTIVE")
-                if ad.remaining_budget is not None and amount > ad.remaining_budget:
+                if ad.remaining_budget is None:
+                    raise ActionRejected("BUDGET_UNKNOWN")
+                if amount > ad.remaining_budget:
                     raise ActionRejected("AMOUNT_EXCEEDS_AD_BUDGET")
         elif kind == "submit_review" and ad.status != "ready_for_review":
             raise ActionRejected("AD_NOT_READY_FOR_REVIEW")
 
+        payload["account_id"] = await self._current_account_id()
         action_id = uuid.uuid4().hex[:32]
         now = int(time.time())
         async with connect(self.settings.database_path) as db:
             await db.execute("BEGIN IMMEDIATE")
             if kind == "increase_budget":
-                total = await _recent_topups(db, now - 86400)
+                total = await _recent_topups(db, now)
                 if total + (amount or Decimal(0)) > self.settings.max_daily_topup:
                     raise ActionRejected("MAX_DAILY_TOPUP")
             elif kind == "decrease_budget":
-                cursor = await db.execute(
-                    "SELECT at,action FROM audit_log WHERE ad_id=? "
-                    "AND action IN ('pause','resume') AND result='done' ORDER BY id DESC LIMIT 1",
-                    (ad.ad_id,),
-                )
-                row = await cursor.fetchone()
-                paused_at = int(row["at"]) if row and row["action"] == "pause" else 0
-                if paused_at == 0 or now - paused_at < 600:
+                if not await _paused_long_enough(db, ad.ad_id, payload["account_id"], now):
                     raise ActionRejected("AD_NOT_INACTIVE_LONG_ENOUGH")
             await db.execute(
                 "INSERT INTO pending_actions "
@@ -137,7 +135,13 @@ class ActionService:
         target_type = target.get("type") if isinstance(target, dict) else None
         if not title or len(title.encode("utf-8")) > 128:
             raise ActionRejected("TITLE_INVALID")
-        if placement not in {"channel_post", "bot_banner", "search_result", "video_banner"}:
+        if placement not in {
+            "channel_post",
+            "news_feed",
+            "bot_banner",
+            "search_result",
+            "video_banner",
+        }:
             raise ActionRejected("PLACEMENT_INVALID")
         if not isinstance(target, dict) or target_type not in {
             "channels",
@@ -172,7 +176,9 @@ class ActionService:
         } and not website_name:
             raise ActionRejected("WEBSITE_NAME_REQUIRED")
         button = params.get("button")
-        if button is not None and (not isinstance(button, str) or button not in BUTTON_TYPES | {""}):
+        if button is not None and (
+            not isinstance(button, str) or button not in BUTTON_TYPES | {""}
+        ):
             raise ActionRejected("BUTTON_INVALID")
         if button and (parsed_url.hostname or "").lower() in {"t.me", "telegram.me", "www.t.me"}:
             raise ActionRejected("BUTTON_INVALID")
@@ -238,11 +244,9 @@ class ActionService:
         if initial_budget > self.settings.max_daily_topup:
             raise ActionRejected("MAX_DAILY_TOPUP")
         if initial_budget > 0:
-            account = await self.client.get_current_account()
-            balance = account.get("remaining_budget") if isinstance(account, dict) else None
-            if balance is not None and Decimal(str(balance)) < initial_budget:
-                raise ActionRejected("NOT_ENOUGH_BUDGET")
+            await self._check_account_balance(currency, initial_budget)
 
+        account_id = await self._current_account_id()
         action_id = uuid.uuid4().hex[:32]
         idempotency_key = str(uuid.uuid4())
         now = int(time.time())
@@ -250,13 +254,14 @@ class ActionService:
         async with connect(self.settings.database_path) as db:
             await db.execute("BEGIN IMMEDIATE")
             if initial_budget > 0:
-                total = await _recent_topups(db, now - 86400)
+                total = await _recent_topups(db, now)
                 if total + initial_budget > self.settings.max_daily_topup:
                     raise ActionRejected("MAX_DAILY_TOPUP")
             payload = {
                 "params": params,
                 "amount": _decimal_text(initial_budget),
                 "currency": currency,
+                "account_id": account_id,
             }
             await db.execute(
                 "INSERT INTO pending_actions "
@@ -397,10 +402,12 @@ class ActionService:
         current_hash = editable_hash(ad)
         if expected_hash is not None and current_hash != expected_hash:
             raise ActionRejected("AD_CHANGED")
+        account_id = await self._current_account_id()
         payload = {
             "ad_id": ad.ad_id,
             "changes": _json_ready(changes),
             "expected_hash": expected_hash or current_hash,
+            "account_id": account_id,
         }
         action_id = uuid.uuid4().hex[:32]
         now = int(time.time())
@@ -473,18 +480,26 @@ class ActionService:
     ) -> str:
         """پس از تایپ شناسه، تبلیغ را متوقف و حذف را برای ۱۱ دقیقه بعد صف می‌کند."""
 
+        async with self._deletion_lock:
+            return await self._confirm_delete(user_id=user_id, role=role, ad=ad, typed_ad_id=typed_ad_id)
+
+    async def _confirm_delete(
+        self, *, user_id: int, role: UserRole, ad: Ad, typed_ad_id: str
+    ) -> str:
+
         self._require_writes(role)
         if typed_ad_id != str(ad.ad_id):
             raise ActionRejected("DELETE_ID_MISMATCH")
+        account_id = await self._current_account_id()
         job_id = uuid.uuid4().hex[:24]
         now = int(time.time())
         idempotency_key = str(uuid.uuid4())
         async with connect(self.settings.database_path) as db:
             try:
                 await db.execute(
-                    "INSERT INTO deletion_jobs(id,user_id,ad_id,state,run_after,attempts,idempotency_key,created_at) "
-                    "VALUES(?,?,?,'pausing',?,0,?,?)",
-                    (job_id, user_id, ad.ad_id, now + 120, idempotency_key, now),
+                    "INSERT INTO deletion_jobs(id,user_id,ad_id,state,run_after,attempts,idempotency_key,created_at,account_id) "
+                    "VALUES(?,?,?,'pausing',?,0,?,?,?)",
+                    (job_id, user_id, ad.ad_id, now + 120, idempotency_key, now, account_id),
                 )
                 await db.commit()
             except sqlite3.IntegrityError as error:
@@ -549,6 +564,11 @@ class ActionService:
     async def run_deletion_jobs(self) -> list[dict[str, Any]]:
         """پردازش کارهای موعدرسیده؛ برداشت ناموفق هرگز به حذف منجر نمی‌شود."""
 
+        async with self._deletion_lock:
+            return await self._run_deletion_jobs()
+
+    async def _run_deletion_jobs(self) -> list[dict[str, Any]]:
+
         if self.settings.read_only:
             return []
 
@@ -567,6 +587,20 @@ class ActionService:
             user_id = int(job["user_id"])
             key = str(job["idempotency_key"])
             if not await self._claim_delete_job(job, now):
+                continue
+            if self.settings.role_for(user_id) is not UserRole.ADMIN:
+                await self._set_delete_job(job_id, "manual_review", now, "ADMIN_REQUIRED")
+                continue
+            try:
+                await self._verify_account(job.get("account_id"))
+            except AdsApiUnavailable as error:
+                await self._retry_delete_job(job, now, error.code, notifications)
+                continue
+            except AdsApiError as error:
+                await self._set_delete_job(job_id, "manual_review", now, error.code)
+                notifications.append(
+                    {"user_id": user_id, "ad_id": ad_id, "state": "unknown", "error": error.code}
+                )
                 continue
             job_state = str(job["state"])
             if job_state == "pausing" or (
@@ -674,7 +708,7 @@ class ActionService:
                     )
                     continue
                 if saved_amount is not None and (
-                    started_at is None or now - int(started_at) >= 86400
+                    started_at is None or now - int(started_at) >= _KEY_REPLAY_WINDOW
                 ):
                     await self._set_delete_job(job_id, "manual_review", now, "WITHDRAW_KEY_EXPIRED")
                     notifications.append(
@@ -699,12 +733,15 @@ class ActionService:
                     )
                     await db.commit()
                 try:
-                    await self.client.call(
-                        "decreaseAdBudget",
-                        {"ad_id": ad_id, "amount": withdrawn_amount},
-                        idempotency_key=key,
-                    )
-                except AdsApiUnavailable:
+                    key_start = int(started_at) if started_at is not None else now
+                    remaining = max(0, key_start + _KEY_REPLAY_WINDOW - time.time())
+                    async with asyncio.timeout(remaining):
+                        await self.client.call(
+                            "decreaseAdBudget",
+                            {"ad_id": ad_id, "amount": withdrawn_amount},
+                            idempotency_key=key,
+                        )
+                except (AdsApiUnavailable, TimeoutError):
                     await self._audit(
                         user_id,
                         "delete_withdraw",
@@ -832,7 +869,24 @@ class ActionService:
             payload = json.loads(row["payload_json"])
             key = row["idempotency_key"]
             age = now - int(row["created_at"])
-            if key and age < 86400:
+            if self.settings.role_for(user_id) is not UserRole.ADMIN:
+                continue
+            if row["error_code"] == "IDEMPOTENT_PARAM_MISMATCH":
+                alerts.append({"user_id": user_id, "action_id": action_id, "state": "unknown", "error": row["error_code"]})
+                continue
+            try:
+                await self._verify_account(payload.get("account_id"))
+            except AdsApiError as error:
+                alerts.append(
+                    {
+                        "user_id": user_id,
+                        "action_id": action_id,
+                        "state": "unknown",
+                        "error": error.code,
+                    }
+                )
+                continue
+            if key and age < _KEY_REPLAY_WINDOW:
                 async with connect(self.settings.database_path) as db:
                     updated = await db.execute(
                         "UPDATE pending_actions SET status='executing' WHERE id=? AND status='unknown'",
@@ -842,21 +896,24 @@ class ActionService:
                 if updated.rowcount != 1:
                     continue
                 try:
-                    response = await self._execute_api(kind, ad_id, payload, str(key))
-                except AdsApiUnavailable:
+                    remaining = max(0, int(row["created_at"]) + _KEY_REPLAY_WINDOW - time.time())
+                    async with asyncio.timeout(remaining):
+                        response = await self._execute_api(kind, ad_id, payload, str(key))
+                except (AdsApiUnavailable, TimeoutError):
                     await self._finish(
                         action_id, user_id, kind, ad_id, payload, "unknown", "NETWORK_ERROR"
                     )
                     alerts.append({"user_id": user_id, "action_id": action_id, "state": "unknown"})
                 except AdsApiError as error:
+                    result = "unknown" if error.code == "IDEMPOTENT_PARAM_MISMATCH" else "failed"
                     await self._finish(
-                        action_id, user_id, kind, ad_id, payload, "failed", error.code
+                        action_id, user_id, kind, ad_id, payload, result, error.code
                     )
                     alerts.append(
                         {
                             "user_id": user_id,
                             "action_id": action_id,
-                            "state": "failed",
+                            "state": result,
                             "error": error.code,
                         }
                     )
@@ -865,33 +922,63 @@ class ActionService:
                     if isinstance(response, Mapping) and response.get("ad_id") is not None:
                         result_ad_id = int(response["ad_id"])
                     await self._finish(action_id, user_id, kind, result_ad_id, payload, "done")
-                    alerts.append({"user_id": user_id, "action_id": action_id, "state": "done"})
+                    alerts.append(
+                        {
+                            "user_id": user_id,
+                            "action_id": action_id,
+                            "state": "done",
+                            "ad_id": result_ad_id,
+                        }
+                    )
                 continue
 
             resolved = False
             if ad_id is not None and kind in {"pause", "resume", "edit_ad", "submit_review"}:
                 try:
                     current = await self._read_ad(ad_id)
-                    if kind == "pause" and current.is_paused is True:
+                    dates_cleared = (
+                        current.activate_date is None and current.deactivate_date is None
+                    )
+                    if kind == "pause" and current.is_paused is True and dates_cleared:
                         resolved = True
-                    elif kind == "resume" and current.is_paused is False:
+                    elif kind == "resume" and current.is_paused is False and dates_cleared:
                         resolved = True
-                    elif kind == "edit_ad" and editable_hash(current) != payload.get(
-                        "expected_hash"
-                    ):
-                        # The ad changed; do not resend a stale edit.
-                        resolved = False
+                    elif kind == "edit_ad":
+                        changes = payload.get("changes", {})
+                        if (
+                            isinstance(changes, dict)
+                            and changes
+                            and edit_changes_applied(current, changes)
+                        ):
+                            resolved = True
+                        elif (
+                            isinstance(changes, dict)
+                            and changes
+                            and editable_hash(current) == payload.get("expected_hash")
+                        ):
+                            async with connect(self.settings.database_path) as db:
+                                claimed = await db.execute(
+                                    "UPDATE pending_actions SET status='executing' "
+                                    "WHERE id=? AND status='unknown'",
+                                    (action_id,),
+                                )
+                                await db.commit()
+                            if claimed.rowcount != 1:
+                                continue
+                            try:
+                                await self.client.call("editAd", {"ad_id": ad_id, **changes})
+                            except AdsApiError as error:
+                                await self._finish(
+                                    action_id, user_id, kind, ad_id, payload, "unknown", error.code
+                                )
+                            else:
+                                resolved = True
                     elif kind == "submit_review" and current.status in {
                         "in_review",
                         "active",
                         "declined",
                     }:
                         resolved = True
-                    elif kind == "edit_ad":
-                        changes = payload.get("changes", {})
-                        if isinstance(changes, dict):
-                            await self.client.call("editAd", {"ad_id": ad_id, **changes})
-                            resolved = True
                 except AdsApiError:
                     resolved = False
             if resolved:
@@ -1023,6 +1110,15 @@ class ActionService:
             return None
         return str(row["status"])
 
+    async def created_ad_id(self, action_id: str, *, user_id: int) -> int | None:
+        async with connect(self.settings.database_path) as db:
+            cursor = await db.execute(
+                "SELECT ad_id FROM pending_actions WHERE id=? AND user_id=? AND kind='create_ad' AND status='done'",
+                (action_id, user_id),
+            )
+            row = await cursor.fetchone()
+        return int(row["ad_id"]) if row is not None and row["ad_id"] is not None else None
+
     async def execute(self, action_id: str, *, user_id: int, role: UserRole) -> str:
         self._require_writes(role)
         now = int(time.time())
@@ -1057,7 +1153,13 @@ class ActionService:
             payload = json.loads(row["payload_json"])
             key = row["idempotency_key"]
 
+        api_dispatched = False
         try:
+            await self._verify_account(payload.get("account_id"))
+            if action_kind == "create_ad" and Decimal(str(payload.get("amount", "0"))) > 0:
+                await self._check_account_balance(
+                    str(payload["currency"]), Decimal(str(payload["amount"]))
+                )
             if action_kind == "edit_ad" and ad_id is not None:
                 current = await self._read_ad(ad_id)
                 if editable_hash(current) != payload.get("expected_hash"):
@@ -1068,7 +1170,17 @@ class ActionService:
                     raise AdsApiError("AD_CHANGED")
                 if current.is_paused != payload.get("expected_is_paused"):
                     raise AdsApiError("AD_CHANGED")
+                if action_kind in {
+                    "increase_budget",
+                    "decrease_budget",
+                } and current.currency != payload.get("currency"):
+                    raise AdsApiError("ACCOUNT_CURRENCY_MISMATCH")
                 if action_kind == "decrease_budget":
+                    async with connect(self.settings.database_path) as db:
+                        if not await _paused_long_enough(
+                            db, ad_id, str(payload["account_id"]), int(time.time())
+                        ):
+                            raise AdsApiError("AD_NOT_INACTIVE_LONG_ENOUGH")
                     if current.remaining_budget is None:
                         raise AdsApiError("BUDGET_UNKNOWN")
                     if Decimal(str(payload["amount"])) > current.remaining_budget:
@@ -1078,17 +1190,31 @@ class ActionService:
                     ) or current.activate_date is not None:
                         raise AdsApiError("AD_MUST_BE_INACTIVE")
                 if action_kind == "increase_budget":
-                    account = await self.client.get_current_account()
-                    balance = account.get("remaining_budget") if isinstance(account, dict) else None
-                    if balance is not None and Decimal(str(balance)) < Decimal(
-                        str(payload["amount"])
-                    ):
-                        raise AdsApiError("NOT_ENOUGH_BUDGET")
+                    await self._check_account_balance(
+                        str(payload["currency"]), Decimal(str(payload["amount"]))
+                    )
+            api_dispatched = True
             response = await self._execute_api(action_kind, ad_id, payload, key)
         except AdsApiUnavailable:
-            await self._finish(action_id, user_id, action_kind, ad_id, payload, "unknown")
-            return "unknown"
+            if api_dispatched:
+                await self._finish(action_id, user_id, action_kind, ad_id, payload, "unknown")
+                return "unknown"
+            await self._finish(
+                action_id,
+                user_id,
+                action_kind,
+                ad_id,
+                payload,
+                "failed",
+                "ACCOUNT_CHECK_UNAVAILABLE",
+            )
+            return "failed:ACCOUNT_CHECK_UNAVAILABLE"
         except AdsApiError as error:
+            if api_dispatched and error.code == "IDEMPOTENT_PARAM_MISMATCH":
+                await self._finish(
+                    action_id, user_id, action_kind, ad_id, payload, "unknown", error.code
+                )
+                return "unknown"
             await self._finish(
                 action_id, user_id, action_kind, ad_id, payload, "failed", error.code
             )
@@ -1146,8 +1272,8 @@ class ActionService:
         amount = payload.get("amount")
         async with connect(self.settings.database_path) as db:
             updated = await db.execute(
-                "UPDATE pending_actions SET status=?, error_code=? WHERE id=? AND status IN ('executing','unknown')",
-                (result, error_code, action_id),
+                "UPDATE pending_actions SET status=?, error_code=?, ad_id=COALESCE(?,ad_id) WHERE id=? AND status IN ('executing','unknown')",
+                (result, error_code, ad_id, action_id),
             )
             if updated.rowcount != 1:
                 await db.rollback()
@@ -1180,6 +1306,7 @@ class ActionService:
                     json.dumps(
                         {
                             "action_id": action_id,
+                            "account_id": payload.get("account_id"),
                             **({"error_code": error_code} if error_code else {}),
                         },
                         ensure_ascii=False,
@@ -1194,8 +1321,58 @@ class ActionService:
         if self.settings.read_only:
             raise ActionRejected("READ_ONLY")
 
+    async def _check_account_balance(self, currency: str, amount: Decimal) -> None:
+        account = await self.client.get_current_account()
+        if not isinstance(account, Mapping) or not isinstance(account.get("currency"), str):
+            raise AdsApiError("ACCOUNT_DATA_INVALID")
+        if account["currency"] != currency:
+            raise AdsApiError("ACCOUNT_CURRENCY_MISMATCH")
+        raw_balance = account.get("remaining_budget")
+        if raw_balance is None or isinstance(raw_balance, bool):
+            raise AdsApiError("ACCOUNT_DATA_INVALID")
+        try:
+            balance = Decimal(str(raw_balance))
+            if not balance.is_finite() or balance < 0:
+                raise ValueError("invalid balance")
+        except (ValueError, ArithmeticError):
+            raise AdsApiError("ACCOUNT_DATA_INVALID") from None
+        if balance < amount:
+            raise AdsApiError("NOT_ENOUGH_BUDGET")
 
-async def _recent_topups(db: Any, since: int) -> Decimal:
+    async def _current_account_id(self) -> str:
+        account = await self.client.get_current_account()
+        account_id = account.get("account_id") if isinstance(account, Mapping) else None
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise AdsApiError("ACCOUNT_ID_UNKNOWN")
+        return account_id
+
+    async def _verify_account(self, expected: object) -> None:
+        if not isinstance(expected, str) or not expected:
+            raise AdsApiError("ACCOUNT_BINDING_MISSING")
+        if await self._current_account_id() != expected:
+            raise AdsApiError("ACCOUNT_CHANGED")
+
+    async def current_account_id(self) -> str:
+        return await self._current_account_id()
+
+    async def verify_draft_account(self, expected: object) -> None:
+        await self._verify_account(expected)
+
+
+async def _paused_long_enough(db: Any, ad_id: int, account_id: str, now: int) -> bool:
+    cursor = await db.execute(
+        "SELECT at,action FROM audit_log WHERE ad_id=? "
+        "AND action IN ('pause','resume') AND result='done' "
+        "AND CASE WHEN json_valid(detail_json) THEN json_extract(detail_json, '$.account_id') END = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (ad_id, account_id),
+    )
+    row = await cursor.fetchone()
+    return bool(row and row["action"] == "pause" and now - int(row["at"]) >= 600)
+
+
+async def _recent_topups(db: Any, now: int) -> Decimal:
+    since = now - 86400
     cursor = await db.execute(
         "SELECT amount,detail_json FROM audit_log WHERE action IN ('increase_budget','create_ad') "
         "AND at >= ? AND result IN ('done','unknown') AND amount IS NOT NULL",
@@ -1216,8 +1393,9 @@ async def _recent_topups(db: Any, since: int) -> Decimal:
         total += Decimal(str(row["amount"]))
     cursor = await db.execute(
         "SELECT id,payload_json FROM pending_actions WHERE kind IN ('increase_budget','create_ad') "
-        "AND status IN ('pending','executing','unknown') AND created_at >= ?",
-        (since,),
+        "AND status IN ('pending','executing','unknown') AND created_at >= ? "
+        "AND (status != 'pending' OR expires_at > ?)",
+        (since, now),
     )
     pending = await cursor.fetchall()
     for row in pending:
@@ -1244,6 +1422,58 @@ def _json_ready(value: Any) -> Any:
     if isinstance(value, list):
         return [_json_ready(item) for item in value]
     return value
+
+
+def edit_changes_applied(ad: Ad, changes: Mapping[str, Any]) -> bool:
+    """Check returned values conservatively before declaring an interrupted edit complete."""
+    media_fields = {
+        "photo_id": ("photo", "photo_id"),
+        "video_id": ("video", "video_id"),
+        "website_photo_id": ("website_photo", "photo_id"),
+    }
+    for field, expected in changes.items():
+        if field in media_fields:
+            attribute, identifier = media_fields[field]
+            media = getattr(ad, attribute)
+            actual = getattr(media, identifier, None) if media is not None else None
+        elif field == "schedule":
+            if expected is False:
+                if ad.schedule is not None:
+                    return False
+                continue
+            if ad.schedule is None or not isinstance(expected, dict):
+                return False
+            try:
+                actual = Schedule.model_validate(ad.schedule.model_dump()).to_wire()
+                expected = Schedule.model_validate(expected).to_wire()
+            except ValidationError:
+                return False
+        elif field in {"activate_date", "deactivate_date"}:
+            actual = getattr(ad, field)
+            if not isinstance(expected, int) or isinstance(expected, bool):
+                return False
+            expected = expected - expected % 60
+        elif field in {"cpm", "daily_budget_limit"}:
+            actual = getattr(ad, field)
+            if actual is None:
+                return False
+            try:
+                expected = Decimal(str(expected))
+            except ArithmeticError:
+                return False
+        elif field == "impression_frequency":
+            actual = ad.impression_frequency if ad.impression_frequency is not None else 1
+        elif field == "show_userpic":
+            actual = bool(ad.show_userpic)
+        elif field in {"button", "additional_info"}:
+            actual = getattr(ad, field) or ""
+        elif field in {"title", "text", "promote_url", "website_name"}:
+            actual = getattr(ad, field)
+        else:
+            return False
+        if actual != expected:
+            return False
+    return bool(changes)
 
 
 def editable_hash(ad: Ad) -> str:

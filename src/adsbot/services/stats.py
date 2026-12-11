@@ -19,19 +19,21 @@ def summarize_stats(rows: list[dict[str, Any]]) -> tuple[dict[str, int], Decimal
     days: dict[str, dict[str, int]] = {}
     for row in rows:
         row_currency = str(row.get("currency") or "")
+        if row_currency not in {"", "EUR", "TON", "XTR"}:
+            raise AdsApiError("INVALID_STATS_DATA")
         if currency and row_currency and currency != row_currency:
             raise AdsApiError("MIXED_STATS_CURRENCIES")
         currency = row_currency or currency
         values: dict[str, int] = {}
         for key in COUNT_FIELDS:
-            try:
-                values[key] = int(row.get(key, 0) or 0)
-            except (TypeError, ValueError):
+            value = row.get(key, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise AdsApiError("INVALID_STATS_DATA") from None
+            values[key] = value
             totals[key] += values[key]
         try:
             amount = Decimal(str(row.get("spent_budget", 0) or 0))
-            if not amount.is_finite():
+            if not amount.is_finite() or amount < 0:
                 raise InvalidOperation
             spent += amount
         except (InvalidOperation, ValueError):
@@ -48,6 +50,7 @@ def summarize_stats(rows: list[dict[str, Any]]) -> tuple[dict[str, int], Decimal
 
 
 def stats_csv(rows: list[dict[str, Any]]) -> bytes:
+    summarize_stats(rows)
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     fields = (

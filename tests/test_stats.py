@@ -128,3 +128,29 @@ async def test_account_stats_24h_requests_five_minute_intervals(tmp_path: Path) 
         )
     assert requests[0].url.path == "/getAccountStats"
     assert b'"interval":300' in requests[0].content
+
+
+@pytest.mark.parametrize("row", [
+    {"views": 1.5}, {"views": True}, {"clicks": -1},
+    {"spent_budget": "NaN"}, {"spent_budget": "-0.01"}, {"currency": "=1+1"},
+])
+def test_invalid_statistics_are_rejected_for_display_and_csv(row: dict) -> None:
+    with pytest.raises(AdsApiError, match="INVALID_STATS_DATA"):
+        summarize_stats([row])
+    with pytest.raises(AdsApiError, match="INVALID_STATS_DATA"):
+        stats_csv([row])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [{}, {"stats": [None]}, ["invalid"], {"stats": "invalid"}])
+async def test_malformed_stats_payload_is_not_silently_reported_as_empty(response: object) -> None:
+    class Client:
+        async def get_account_stats(self, *args: object) -> object:
+            return response
+        async def get_ad_stats(self, *args: object) -> object:
+            return response
+    service = AdsService(Client())  # type: ignore[arg-type]
+    with pytest.raises(AdsApiError, match="INVALID_STATS_DATA"):
+        await service.account_stats(1, 2, 300)
+    with pytest.raises(AdsApiError, match="INVALID_STATS_DATA"):
+        await service.ad_stats(42, 1, 2, 300)

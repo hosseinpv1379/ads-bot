@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
 from PIL import Image
 
 from adsbot.bot.handlers import (
@@ -23,6 +24,9 @@ from adsbot.services.ads import AdsService
 class FakeMediaClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any] | None, Any, bool | None]] = []
+
+    async def get_current_account(self) -> dict[str, str]:
+        return {"account_id": "account-1", "currency": "EUR", "remaining_budget": "100"}
 
     async def call(
         self,
@@ -45,6 +49,7 @@ class FakeMediaClient:
                 "title": "Test",
                 "status": "active",
                 "currency": "EUR",
+                "cpm": "1.25",
                 "target": {"type": "channels"},
                 "remaining_budget": "1",
             }
@@ -113,6 +118,7 @@ async def save_media_draft(database_path: Path, user_id: int = 10) -> None:
         "media",
         {
             "target_type": "channels",
+            "account_id": "account-1",
             "promote_url": "https://t.me/example",
             "website_info": {},
         },
@@ -198,6 +204,21 @@ async def test_back_from_edit_input_allows_selecting_another_field(tmp_path: Pat
     assert draft is not None and draft[1]["field"] == "text"
 
 
+async def test_cpm_shortcut_prepares_confirmation_without_writing(tmp_path: Path) -> None:
+    database_path = tmp_path / "adsbot.sqlite3"
+    context, _, client = await setup_media_context(database_path)
+    query = SimpleNamespace(
+        edit_message_text=AsyncMock(), answer=AsyncMock(), data="edit:cpm:44:up"
+    )
+    update = make_callback_update(query)
+    await _begin_edit(update, context, 44, "cpm")
+    await menu_callback(update, context)
+    draft = await get_draft(database_path, 10)
+    assert draft is not None and draft[0] == "edit_preview"
+    assert draft[1]["before"] == "1.25" and draft[1]["after"] == "1.38"
+    assert client.calls == []
+
+
 async def test_website_and_advanced_wizard_without_json(tmp_path: Path) -> None:
     database_path = tmp_path / "adsbot.sqlite3"
     context, _, client = await setup_media_context(database_path)
@@ -212,6 +233,7 @@ async def test_website_and_advanced_wizard_without_json(tmp_path: Path) -> None:
         "initial_budget": "0",
         "daily_budget_limit": "0",
         "currency": "EUR",
+        "account_id": "account-1",
     }
     await save_draft(database_path, 10, "website_info", values)
     query = SimpleNamespace(edit_message_text=AsyncMock())
@@ -243,6 +265,31 @@ async def test_website_and_advanced_wizard_without_json(tmp_path: Path) -> None:
     assert "action_id" in stored[1] and client.calls == []
 
 
+async def test_failed_create_preview_returns_to_editable_draft(tmp_path: Path) -> None:
+    database_path = tmp_path / "adsbot.sqlite3"
+    context, _, client = await setup_media_context(database_path)
+    values = {
+        "title": "Demo",
+        "target_type": "channels",
+        "target": {"type": "channels"},
+        "placement": "channel_post",
+        "promote_url": "https://t.me/demo",
+        "text": "Text",
+        "cpm": "1",
+        "initial_budget": "51",
+        "daily_budget_limit": "0",
+        "currency": "EUR",
+    }
+    await save_draft(database_path, 10, "advanced", values)
+    query = SimpleNamespace(edit_message_text=AsyncMock())
+    await wizard_callback(make_callback_update(query), context, "wiz:adv:done")
+    draft = await get_draft(database_path, 10)
+    assert draft is not None and draft[0] == "advanced" and "action_id" not in draft[1]
+    assert draft[1]["initial_budget"] == "51" and client.calls == []
+    buttons = query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+    assert any(button.callback_data == "wiz:back" for row in buttons for button in row)
+
+
 async def test_read_only_media_attachment_never_downloads_or_uploads(
     tmp_path: Path,
 ) -> None:
@@ -270,3 +317,17 @@ async def test_read_only_media_attachment_never_downloads_or_uploads(
     assert (
         message.reply_text.await_args.args[0] == "حالت فقط‌خواندنی روشن است؛ هیچ تغییری ارسال نشد."
     )
+
+
+@pytest.mark.asyncio
+async def test_media_upload_rejects_draft_from_another_account(tmp_path: Path) -> None:
+    db = tmp_path / "bot.db"
+    context, bot, client = await setup_media_context(db)
+    await save_media_draft(db)
+    await wizard_callback(make_callback_update(SimpleNamespace(edit_message_text=AsyncMock())), context, "wiz:media:photo")
+    async def other_account() -> dict[str, str]:
+        return {"account_id": "account-2", "currency": "EUR", "remaining_budget": "100"}
+    client.get_current_account = other_account  # type: ignore[method-assign]
+    document = SimpleNamespace(file_id="file", file_size=len(bot.data))
+    await unsupported_attachment(make_attachment_update(make_message(document=document)), context)
+    assert bot.file_ids == [] and client.calls == []
