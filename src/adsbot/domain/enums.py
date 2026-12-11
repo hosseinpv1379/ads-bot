@@ -1,0 +1,31 @@
+"""مقادیر دامنه‌ای مشترک بین لایه‌ها."""
+
+from enum import StrEnum
+
+
+class UserRole(StrEnum):
+    ADMIN = "admin"
+    VIEWER = "viewer"
+
+
+class AdStatus(StrEnum):
+    ACTIVE = "active"
+    IN_REVIEW = "in_review"
+    READY_FOR_REVIEW = "ready_for_review"
+    DECLINED = "declined"
+    ON_HOLD = "on_hold"
+    STOPPED = "stopped"
+
+
+class Placement(StrEnum):
+    CHANNEL_POST = "channel_post"
+    BOT_BANNER = "bot_banner"
+    SEARCH_RESULT = "search_result"
+    VIDEO_BANNER = "video_banner"
+
+
+class TargetType(StrEnum):
+    CHANNELS = "channels"
+    USERS = "users"
+    BOTS = "bots"
+    SEARCH = "search"
