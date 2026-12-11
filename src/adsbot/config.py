@@ -56,6 +56,14 @@ class Settings(BaseSettings):
         normalized_token = token.get_secret_value().strip()
         return SecretStr(normalized_token) if normalized_token else None
 
+    @field_validator("proxy_url", mode="before")
+    @classmethod
+    def normalize_proxy_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
     @field_validator("log_level", mode="before")
     @classmethod
     def normalize_log_level(cls, value: str) -> str:

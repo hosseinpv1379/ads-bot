@@ -41,6 +41,7 @@ from adsbot.bot.keyboards import (
     wizard_choices,
 )
 from adsbot.config import Settings
+from adsbot.diagnostics import traceback_frames
 from adsbot.db.store import (
     delete_draft,
     get_draft,
@@ -1999,8 +2000,10 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    error_name = type(context.error).__name__ if context.error is not None else "UnknownError"
-    logger.error("پردازش update با خطای %s پایان یافت", error_name)
+    error = context.error
+    error_name = type(error).__name__ if error is not None else "UnknownError"
+    trace = traceback_frames(error) if error is not None else "traceback در دسترس نیست"
+    logger.error("پردازش update با خطای %s پایان یافت؛ محل خطا:\n%s", error_name, trace)
 
 
 def _settings_text(

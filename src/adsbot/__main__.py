@@ -13,12 +13,22 @@ from adsbot.ads_api import AdsApiClient
 from adsbot.bot.commands import sync_command_menu
 from adsbot.bot.handlers import register_handlers
 from adsbot.config import Settings
+from adsbot.diagnostics import traceback_frames
 from adsbot.db.store import get_user_language, initialize_database
 from adsbot.i18n import translate
 from adsbot.services.actions import ActionService
 from adsbot.services.ads import AdsService
 from adsbot.services.maintenance import cleanup_database, write_heartbeat
 from adsbot.services.monitoring import alert_recipients, daily_report, daily_report_time, watch_ads
+
+
+def _log_job_error(message: str, error: Exception) -> None:
+    logging.getLogger(__name__).error(
+        "%s با خطای %s پایان یافت؛ محل خطا:\n%s",
+        message,
+        type(error).__name__,
+        traceback_frames(error),
+    )
 
 
 def build_application(settings: Settings) -> Application[Any, Any, Any, Any, Any, Any]:
@@ -57,9 +67,7 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
                 result = await actions.reconcile_unknown_actions()
                 await notify_reconciled(application, settings, result)
             except Exception as error:
-                logging.getLogger(__name__).error(
-                    "بازیابی وضعیت عملیات با خطای %s پایان یافت", type(error).__name__
-                )
+                _log_job_error("بازیابی وضعیت عملیات", error)
         application.job_queue.run_repeating(
             run_deletion_jobs, interval=60, first=10, name="delete_runner"
         )
@@ -97,9 +105,7 @@ async def run_deletion_jobs(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         notifications = await actions.run_deletion_jobs()
     except Exception as error:
-        logging.getLogger(__name__).error(
-            "اجرای کارهای حذف با خطای %s پایان یافت", type(error).__name__
-        )
+        _log_job_error("اجرای کارهای حذف", error)
         return
     for item in notifications:
         user_id = int(str(item["user_id"]))
@@ -130,9 +136,7 @@ async def run_reconciliation(context: ContextTypes.DEFAULT_TYPE) -> None:
         notifications = await actions.reconcile_unknown_actions()
         await notify_reconciled(application, settings, notifications)
     except Exception as error:
-        logging.getLogger(__name__).error(
-            "بازیابی وضعیت عملیات با خطای %s پایان یافت", type(error).__name__
-        )
+        _log_job_error("بازیابی وضعیت عملیات", error)
 
 
 async def notify_reconciled(
@@ -169,9 +173,7 @@ async def run_watch_ads(context: ContextTypes.DEFAULT_TYPE) -> None:
         events = await watch_ads(settings, service)
         recipients = await alert_recipients(settings.database_path)
     except Exception as error:
-        logging.getLogger(__name__).error(
-            "پایش تبلیغ‌ها با خطای %s پایان یافت", type(error).__name__
-        )
+        _log_job_error("پایش تبلیغ‌ها", error)
         return
     for event in events:
         for user_id in recipients:
@@ -212,9 +214,7 @@ async def run_daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
         report = await daily_report(service)
         recipients = await alert_recipients(settings.database_path)
     except Exception as error:
-        logging.getLogger(__name__).error(
-            "گزارش روزانه با خطای %s پایان یافت", type(error).__name__
-        )
+        _log_job_error("گزارش روزانه", error)
         return
     for user_id in recipients:
         language = await get_user_language(settings.database_path, user_id, settings.default_lang)
@@ -237,18 +237,14 @@ async def run_cleanup(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         await cleanup_database(settings.database_path)
     except Exception as error:
-        logging.getLogger(__name__).error(
-            "پاک‌سازی پایگاه داده با خطای %s پایان یافت", type(error).__name__
-        )
+        _log_job_error("پاک‌سازی پایگاه داده", error)
 
 
 async def run_heartbeat(_: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         write_heartbeat()
     except OSError as error:
-        logging.getLogger(__name__).error(
-            "ثبت heartbeat با خطای %s پایان یافت", type(error).__name__
-        )
+        _log_job_error("ثبت heartbeat", error)
 
 
 def main() -> None:

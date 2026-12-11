@@ -52,7 +52,8 @@ class AdsApiClient:
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._token = token
-        self._proxy_url = proxy_url
+        normalized_proxy = proxy_url.strip() if proxy_url is not None else ""
+        self._proxy_url = normalized_proxy or None
         self._timeout = timeout
         self._client = client
         self._owns_client = client is None
