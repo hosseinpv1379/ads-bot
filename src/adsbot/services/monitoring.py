@@ -3,7 +3,6 @@
 import time
 from datetime import UTC, datetime, timedelta
 from datetime import time as day_time
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -12,6 +11,7 @@ from adsbot.config import Settings
 from adsbot.db.store import connect
 from adsbot.domain.money import format_money
 from adsbot.services.ads import AdsService
+from adsbot.services.stats import summarize_stats
 
 
 async def watch_ads(settings: Settings, service: AdsService) -> list[dict[str, Any]]:
@@ -28,13 +28,15 @@ async def watch_ads(settings: Settings, service: AdsService) -> list[dict[str, A
             remaining = (
                 format(ad.remaining_budget, "f") if ad.remaining_budget is not None else None
             )
-            low_now = (
-                ad.remaining_budget is not None and ad.remaining_budget <= settings.low_budget_alert
-            )
             previous_status = str(previous["status"]) if previous is not None else None
             previous_alert = str(previous["last_alert"] or "") if previous is not None else ""
             status_changed = previous_status is not None and previous_status != ad.status
             old_low = previous_alert.endswith("|low")
+            low_now = (
+                old_low
+                if ad.remaining_budget is None
+                else ad.remaining_budget <= settings.low_budget_alert
+            )
             if status_changed:
                 events.append(
                     {
@@ -78,28 +80,14 @@ async def daily_report(service: AdsService) -> dict[str, Any]:
     start = datetime.combine(today - timedelta(days=1), day_time.min, tzinfo=UTC)
     end = datetime.combine(today, day_time.min, tzinfo=UTC)
     rows = await service.account_stats(int(start.timestamp()), int(end.timestamp()), 86400)
+    counts, spent, currency, _ = summarize_stats(rows)
     totals: dict[str, Any] = {
-        "views": 0,
-        "clicks": 0,
-        "opens": 0,
-        "actions": 0,
-        "spent_budget": Decimal(0),
-        "currency": "",
+        **counts,
+        "spent_budget": spent,
+        "currency": currency,
         "date": (today - timedelta(days=1)).isoformat(),
     }
-    for row in rows:
-        for key in ("views", "clicks", "opens", "actions"):
-            try:
-                totals[key] += int(row.get(key, 0) or 0)
-            except (TypeError, ValueError):
-                pass
-        try:
-            totals["spent_budget"] += Decimal(str(row.get("spent_budget", 0) or 0))
-        except Exception:
-            pass
-        if row.get("currency"):
-            totals["currency"] = str(row["currency"])
-    if not totals["currency"]:
+    if not currency:
         totals["currency"] = (await service.account()).currency
     totals["spent"] = format_money(totals["spent_budget"], totals["currency"])
     return totals

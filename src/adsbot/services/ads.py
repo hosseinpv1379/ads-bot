@@ -38,9 +38,11 @@ class AdsService:
         self.client = client
         self.cache_ttl = cache_ttl
         self._ads_cache: tuple[float, list[Ad]] | None = None
+        self._cache_generation = 0
 
     def invalidate(self) -> None:
         self._ads_cache = None
+        self._cache_generation += 1
 
     async def account(self) -> Account:
         try:
@@ -54,26 +56,28 @@ class AdsService:
         if not refresh and self._ads_cache and now - self._ads_cache[0] < self.cache_ttl:
             return list(self._ads_cache[1])
         ads: list[Ad] = []
-        offset: int | str = 0
-        seen_offsets: set[int | str] = set()
+        generation = self._cache_generation
+        offset: str | None = None
+        seen_offsets: set[str] = set()
         for _ in range(100):
             page_value = await self.client.get_ads_list(
                 offset=offset, limit=100, return_target=True
             )
             page_ads, next_offset, _ = _ads_payload(page_value)
             ads.extend(page_ads)
-            if next_offset is not None:
+            if next_offset:
+                if not isinstance(next_offset, str):
+                    raise AdsApiError("INVALID_AD_LIST")
                 if next_offset == offset or next_offset in seen_offsets:
                     raise AdsApiError("PAGINATION_LOOP")
-                seen_offsets.add(offset)
+                seen_offsets.add(next_offset)
                 offset = next_offset
-            elif len(page_ads) == 100 and isinstance(offset, int):
-                offset += len(page_ads)
             else:
                 break
         else:
             raise AdsApiError("TOO_MANY_AD_PAGES")
-        self._ads_cache = (now, ads)
+        if generation == self._cache_generation:
+            self._ads_cache = (now, ads)
         return list(ads)
 
     async def ad(self, ad_id: int) -> Ad:
@@ -120,9 +124,7 @@ class AdsService:
     async def ad_transactions(
         self, ad_id: int, *, offset: int | str = 0, limit: int = 20
     ) -> list[dict[str, Any]]:
-        value = await self.client.get_ad_transactions_list(
-            ad_id, offset=offset, limit=limit
-        )
+        value = await self.client.get_ad_transactions_list(ad_id, offset=offset, limit=limit)
         if isinstance(value, list):
             return [dict(item) for item in value if isinstance(item, Mapping)]
         if isinstance(value, Mapping):
@@ -130,6 +132,60 @@ class AdsService:
             if isinstance(rows, list):
                 return [dict(item) for item in rows if isinstance(item, Mapping)]
         raise AdsApiError("INVALID_TRANSACTION_DATA")
+
+    async def target_catalog(self, kind: str) -> list[dict[str, Any]]:
+        methods = {
+            "languages": ("getTargetLanguagesList", "language_code"),
+            "countries": ("getTargetCountriesList", "country_code"),
+            "topics": ("getTargetTopicsList", "topic_id"),
+        }
+        if kind not in methods:
+            raise AdsApiError("INVALID_CATALOG")
+        method, key = methods[kind]
+        result = await self.client.call(method)
+        if not isinstance(result, list):
+            raise AdsApiError("INVALID_CATALOG_DATA")
+        items = []
+        for item in result:
+            if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
+                raise AdsApiError("INVALID_CATALOG_DATA")
+            identifier = item.get(key)
+            if isinstance(identifier, bool) or not isinstance(identifier, (int, str)):
+                raise AdsApiError("INVALID_CATALOG_DATA")
+            items.append({"id": identifier, "name": item["name"]})
+        return items
+
+    async def target_locations(self, country: str, query: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        offset: str | None = None
+        seen: set[str] = set()
+        for _ in range(10):
+            params: dict[str, Any] = {"country_code": country, "query": query, "limit": 100}
+            if offset:
+                params["offset"] = offset
+            result = _mapping(await self.client.call("getTargetLocationsList", params))
+            locations = result.get("locations")
+            if not isinstance(locations, list):
+                raise AdsApiError("INVALID_CATALOG_DATA")
+            for location in locations:
+                if not isinstance(location, Mapping) or not isinstance(location.get("name"), str):
+                    raise AdsApiError("INVALID_CATALOG_DATA")
+                identifier = location.get("location_id")
+                if isinstance(identifier, bool) or not isinstance(identifier, int):
+                    raise AdsApiError("INVALID_CATALOG_DATA")
+                region = location.get("region")
+                name = location["name"] + (
+                    f" ({region})" if isinstance(region, str) and region else ""
+                )
+                items.append({"id": identifier, "name": name})
+            next_offset = result.get("next_offset")
+            if not next_offset:
+                return items
+            if not isinstance(next_offset, str) or next_offset in seen:
+                raise AdsApiError("PAGINATION_LOOP")
+            seen.add(next_offset)
+            offset = next_offset
+        raise AdsApiError("TOO_MANY_LOCATIONS_REFINE_QUERY")
 
     async def resolve_target_usernames(self, target: dict[str, Any]) -> None:
         for field, method, parameter, result_key in (
@@ -143,7 +199,10 @@ class AdsService:
             resolved: list[Any] = []
             for item in items:
                 if isinstance(item, str) and item.startswith("@"):
-                    result = await self.client.call(method, {parameter: item})
+                    params: dict[str, Any] = {parameter: item}
+                    if field == "exclude_channel_ids":
+                        params["for_excluding"] = True
+                    result = await self.client.call(method, params)
                     if not isinstance(result, Mapping) or result.get(result_key) is None:
                         raise AdsApiError("TARGET_RESOLVE_FAILED")
                     resolved.append(result[result_key])

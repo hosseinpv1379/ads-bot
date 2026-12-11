@@ -9,4 +9,5 @@ data
 .pytest_cache
 .mypy_cache
 .ruff_cache
+Telegram Ads.html
 

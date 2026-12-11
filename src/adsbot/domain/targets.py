@@ -1,8 +1,9 @@
 """مدل‌های ورودی target و اعتبارسنجی سقف‌های مستندشده در plan.md."""
 
-from typing import Annotated, Literal
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 PeerRef = int | str
 
@@ -93,3 +94,59 @@ AdTarget = Annotated[
     ChannelsTarget | UsersTarget | BotsTarget | SearchTarget,
     Field(discriminator="type"),
 ]
+
+
+def target_from_api(target: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert returned AdTarget objects to InputAdTarget without dropping restrictions."""
+    nested = {
+        "languages": ("language_codes", "language_code"),
+        "countries": ("country_codes", "country_code"),
+        "locations": ("location_ids", "location_id"),
+        "topics": ("topic_ids", "topic_id"),
+        "exclude_topics": ("exclude_topic_ids", "topic_id"),
+        "channels": ("channel_ids", "channel_id"),
+        "exclude_channels": ("exclude_channel_ids", "channel_id"),
+        "bots": ("bot_ids", "bot_id"),
+    }
+    allowed = {
+        "type",
+        "language_codes",
+        "country_codes",
+        "location_ids",
+        "topic_ids",
+        "exclude_topic_ids",
+        "channel_ids",
+        "exclude_channel_ids",
+        "bot_ids",
+        "search_queries",
+        "intersect_topics",
+        "device",
+        "exclude_political_channels",
+        "political_channels_only",
+    }
+    result: dict[str, Any] = {}
+    for field, value in target.items():
+        if field in {"audiences", "exclude_audiences", "audience_ids", "exclude_audience_ids"}:
+            if value:
+                raise ValueError("Audience targeting cannot be copied in v1")
+            continue
+        if field in nested:
+            destination, identifier = nested[field]
+            if not isinstance(value, list):
+                raise ValueError(f"Invalid target field: {field}")
+            converted = []
+            for entry in value:
+                if not isinstance(entry, Mapping) or entry.get(identifier) is None:
+                    raise ValueError(f"Missing target identifier: {field}")
+                converted.append(entry[identifier])
+            if destination in result:
+                raise ValueError(f"Duplicate target field: {destination}")
+            result[destination] = converted
+        elif field in allowed:
+            if field in result:
+                raise ValueError(f"Duplicate target field: {field}")
+            result[field] = value
+        elif value not in (None, [], False):
+            raise ValueError(f"Unsupported target restriction: {field}")
+    validated = cast(AdTarget, TypeAdapter(cast(Any, AdTarget)).validate_python(result))
+    return validated.model_dump(mode="json")

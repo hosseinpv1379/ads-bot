@@ -15,10 +15,12 @@ from pydantic import ValidationError
 from adsbot.ads_api import AdsApiClient, AdsApiError, AdsApiUnavailable
 from adsbot.config import Settings
 from adsbot.db.store import connect
-from adsbot.domain.enums import UserRole
+from adsbot.domain.enums import BUTTON_TYPES, UserRole
 from adsbot.domain.media import MediaKind
 from adsbot.domain.models import Ad
 from adsbot.domain.money import validate_money
+from adsbot.domain.schedule import Schedule
+from adsbot.domain.targets import target_from_api
 
 
 class ActionRejected(RuntimeError):
@@ -89,18 +91,19 @@ class ActionService:
         action_id = uuid.uuid4().hex[:32]
         now = int(time.time())
         async with connect(self.settings.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
             if kind == "increase_budget":
                 total = await _recent_topups(db, now - 86400)
                 if total + (amount or Decimal(0)) > self.settings.max_daily_topup:
                     raise ActionRejected("MAX_DAILY_TOPUP")
             elif kind == "decrease_budget":
                 cursor = await db.execute(
-                    "SELECT MAX(at) AS paused_at FROM audit_log "
-                    "WHERE ad_id=? AND action='pause' AND result='done'",
+                    "SELECT at,action FROM audit_log WHERE ad_id=? "
+                    "AND action IN ('pause','resume') AND result='done' ORDER BY id DESC LIMIT 1",
                     (ad.ad_id,),
                 )
                 row = await cursor.fetchone()
-                paused_at = int(row["paused_at"]) if row and row["paused_at"] is not None else 0
+                paused_at = int(row["at"]) if row and row["action"] == "pause" else 0
                 if paused_at == 0 or now - paused_at < 600:
                     raise ActionRejected("AD_NOT_INACTIVE_LONG_ENOUGH")
             await db.execute(
@@ -125,6 +128,7 @@ class ActionService:
         self, *, user_id: int, role: UserRole, params: dict[str, Any], currency: str
     ) -> str:
         self._require_writes(role)
+        params = dict(params)
         title = str(params.get("title", ""))
         placement = params.get("placement")
         target = params.get("target")
@@ -135,8 +139,17 @@ class ActionService:
             raise ActionRejected("TITLE_INVALID")
         if placement not in {"channel_post", "bot_banner", "search_result", "video_banner"}:
             raise ActionRejected("PLACEMENT_INVALID")
-        if target_type not in {"channels", "users", "bots", "search"}:
+        if not isinstance(target, dict) or target_type not in {
+            "channels",
+            "users",
+            "bots",
+            "search",
+        }:
             raise ActionRejected("TARGET_INVALID")
+        try:
+            params["target"] = target_from_api(target)
+        except (ValueError, ValidationError) as error:
+            raise ActionRejected("TARGET_INVALID") from error
         if (
             not promote_url
             or len(promote_url) > 256
@@ -152,11 +165,17 @@ class ActionService:
             not isinstance(website_name, str) or not 1 <= len(website_name) <= 40
         ):
             raise ActionRejected("WEBSITE_NAME_INVALID")
-        if (
-            (parsed_url.hostname or "").lower() not in {"t.me", "telegram.me", "www.t.me"}
-            and not website_name
-        ):
+        if (parsed_url.hostname or "").lower() not in {
+            "t.me",
+            "telegram.me",
+            "www.t.me",
+        } and not website_name:
             raise ActionRejected("WEBSITE_NAME_REQUIRED")
+        button = params.get("button")
+        if button is not None and (not isinstance(button, str) or button not in BUTTON_TYPES | {""}):
+            raise ActionRejected("BUTTON_INVALID")
+        if button and (parsed_url.hostname or "").lower() in {"t.me", "telegram.me", "www.t.me"}:
+            raise ActionRejected("BUTTON_INVALID")
         if params.get("photo_id") and params.get("video_id"):
             raise ActionRejected("MEDIA_CONFLICT")
         if (params.get("photo_id") or params.get("video_id")) and target_type not in {
@@ -167,14 +186,55 @@ class ActionService:
         try:
             cpm = Decimal(str(params["cpm"]))
             initial_budget = Decimal(str(params.get("initial_budget", "0")))
+            daily_budget = Decimal(str(params.get("daily_budget_limit", "0")))
             validate_money(cpm, currency, "cpm")
             validate_money(initial_budget, currency, "budget", allow_zero=True)
+            validate_money(daily_budget, currency, "budget", allow_zero=True)
         except (KeyError, ValueError, ArithmeticError) as error:
             raise ActionRejected("CREATE_AMOUNT_INVALID") from error
         if cpm > self.settings.max_cpm:
             raise ActionRejected("MAX_CPM")
-        if initial_budget > self.settings.max_ad_budget:
+        if (
+            initial_budget > self.settings.max_ad_budget
+            or daily_budget > self.settings.max_ad_budget
+        ):
             raise ActionRejected("MAX_AD_BUDGET")
+        frequency = params.get("impression_frequency")
+        if frequency is not None and (
+            isinstance(frequency, bool) or not isinstance(frequency, int) or not 1 <= frequency <= 4
+        ):
+            raise ActionRejected("IMPRESSION_FREQUENCY_INVALID")
+        if "show_userpic" in params and not isinstance(params["show_userpic"], bool):
+            raise ActionRejected("BOOLEAN_INVALID")
+        if "is_paused" in params and not isinstance(params["is_paused"], bool):
+            raise ActionRejected("BOOLEAN_INVALID")
+        info = params.get("additional_info")
+        if info is not None and (not isinstance(info, str) or len(info) > 64):
+            raise ActionRejected("ADDITIONAL_INFO_TOO_LONG")
+        if "schedule" in params:
+            try:
+                schedule = Schedule.model_validate(params["schedule"])
+            except ValidationError as error:
+                raise ActionRejected("SCHEDULE_INVALID") from error
+            if schedule.use_viewer_timezone and target_type != "users":
+                raise ActionRejected("SCHEDULE_INVALID")
+            params["schedule"] = schedule.to_wire()
+        now = int(time.time())
+        for field in ("activate_date", "deactivate_date"):
+            if field in params:
+                value = params[field]
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or not now < value <= now + 365 * 86400
+                ):
+                    raise ActionRejected("DATE_INVALID")
+        if (
+            params.get("activate_date")
+            and params.get("deactivate_date")
+            and params["deactivate_date"] <= params["activate_date"]
+        ):
+            raise ActionRejected("DATE_ORDER_INVALID")
         if initial_budget > self.settings.max_daily_topup:
             raise ActionRejected("MAX_DAILY_TOPUP")
         if initial_budget > 0:
@@ -188,6 +248,7 @@ class ActionService:
         now = int(time.time())
         params = _json_ready(params)
         async with connect(self.settings.database_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
             if initial_budget > 0:
                 total = await _recent_topups(db, now - 86400)
                 if total + initial_budget > self.settings.max_daily_topup:
@@ -249,10 +310,36 @@ class ActionService:
             raise ActionRejected("TITLE_INVALID")
         if "text" in changes and (not changes["text"] or len(str(changes["text"])) > 160):
             raise ActionRejected("TEXT_INVALID")
-        if "promote_url" in changes and (
-            not changes["promote_url"] or len(str(changes["promote_url"])) > 256
+        if "promote_url" in changes:
+            value = changes["promote_url"]
+            if not isinstance(value, str) or not value or len(value) > 256:
+                raise ActionRejected("URL_INVALID")
+            parsed = urlsplit(value)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ActionRejected("URL_INVALID")
+            if (parsed.hostname or "").lower() not in {"t.me", "telegram.me", "www.t.me"} and not (
+                changes.get("website_name") or ad.website_name
+            ):
+                raise ActionRejected("WEBSITE_NAME_REQUIRED")
+        if "website_name" in changes:
+            value = changes["website_name"]
+            if not isinstance(value, str) or not 1 <= len(value) <= 40:
+                raise ActionRejected("WEBSITE_NAME_INVALID")
+        if "button" in changes and (
+            not isinstance(changes["button"], str) or changes["button"] not in BUTTON_TYPES | {""}
         ):
-            raise ActionRejected("URL_INVALID")
+            raise ActionRejected("BUTTON_INVALID")
+        if changes.get("photo_id") and changes.get("video_id"):
+            raise ActionRejected("MEDIA_CONFLICT")
+        for field in ("photo_id", "video_id", "website_photo_id"):
+            if field in changes and (
+                not isinstance(changes[field], str) or not changes[field].strip()
+            ):
+                raise ActionRejected("MEDIA_ID_INVALID")
+        if (changes.get("photo_id") or changes.get("video_id")) and (ad.target or {}).get(
+            "type"
+        ) not in {"channels", "users"}:
+            raise ActionRejected("MEDIA_TARGET_INVALID")
         if "cpm" in changes:
             if ad.currency is None:
                 raise ActionRejected("CURRENCY_UNKNOWN")
@@ -269,8 +356,14 @@ class ActionService:
             if amount > self.settings.max_ad_budget:
                 raise ActionRejected("MAX_AD_BUDGET")
             changes["daily_budget_limit"] = _decimal_text(amount)
-        if "impression_frequency" in changes and not 1 <= int(changes["impression_frequency"]) <= 4:
-            raise ActionRejected("IMPRESSION_FREQUENCY_INVALID")
+        if "impression_frequency" in changes:
+            frequency = changes["impression_frequency"]
+            if (
+                isinstance(frequency, bool)
+                or not isinstance(frequency, int)
+                or not 1 <= frequency <= 4
+            ):
+                raise ActionRejected("IMPRESSION_FREQUENCY_INVALID")
         if "show_userpic" in changes and not isinstance(changes["show_userpic"], bool):
             raise ActionRejected("BOOLEAN_INVALID")
         if "additional_info" in changes:
@@ -279,12 +372,27 @@ class ActionService:
                 raise ActionRejected("ADDITIONAL_INFO_TOO_LONG")
             if ad.additional_info:
                 raise ActionRejected("ADDITIONAL_INFO_LOCKED")
-        if (
-            "schedule" in changes
-            and changes["schedule"] is not False
-            and not isinstance(changes["schedule"], dict)
-        ):
-            raise ActionRejected("SCHEDULE_INVALID")
+        if "schedule" in changes and changes["schedule"] is not False:
+            try:
+                schedule = Schedule.model_validate(changes["schedule"])
+            except ValidationError as error:
+                raise ActionRejected("SCHEDULE_INVALID") from error
+            if schedule.use_viewer_timezone and (ad.target or {}).get("type") != "users":
+                raise ActionRejected("SCHEDULE_INVALID")
+            changes["schedule"] = schedule.to_wire()
+        for field in ("activate_date", "deactivate_date"):
+            if field in changes:
+                value = changes[field]
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or not int(time.time()) < value <= int(time.time()) + 365 * 86400
+                ):
+                    raise ActionRejected("DATE_INVALID")
+        activate = changes.get("activate_date", ad.activate_date)
+        deactivate = changes.get("deactivate_date", ad.deactivate_date)
+        if activate and deactivate and deactivate <= activate:
+            raise ActionRejected("DATE_ORDER_INVALID")
 
         current_hash = editable_hash(ad)
         if expected_hash is not None and current_hash != expected_hash:
@@ -330,7 +438,7 @@ class ActionService:
         method, result_key = {
             "photo": ("uploadAdPhoto", "photo_id"),
             "video": ("uploadAdVideo", "video_id"),
-            "website_photo": ("uploadWebsitePhoto", "website_photo_id"),
+            "website_photo": ("uploadWebsitePhoto", "photo_id"),
         }[media_kind]
         audit_action = f"upload_{media_kind}"
         try:
@@ -385,16 +493,10 @@ class ActionService:
                     raise ActionRejected("DELETE_ALREADY_QUEUED") from None
                 raise
         try:
-            if ad.is_paused is not True and ad.status != "stopped":
-                await self.client.call(
-                    "editAd",
-                    {
-                        "ad_id": ad.ad_id,
-                        "is_paused": True,
-                        "activate_date": None,
-                        "deactivate_date": None,
-                    },
-                )
+            await self.client.call(
+                "editAd",
+                {"ad_id": ad.ad_id, "is_paused": True},
+            )
         except AdsApiUnavailable:
             await self._set_delete_job(job_id, "unknown", now + 60, "NETWORK_ERROR")
             await self._audit(user_id, "delete_pause", ad.ad_id, "unknown", None, "NETWORK_ERROR")
@@ -403,7 +505,7 @@ class ActionService:
             await self._set_delete_job(job_id, "failed", now, error.code)
             await self._audit(user_id, "delete_pause", ad.ad_id, "failed", None, error.code)
             raise
-        await self._set_delete_job(job_id, "waiting", now + 660, None)
+        await self._set_delete_job(job_id, "waiting", int(time.time()) + 660, None)
         await self._audit(user_id, "delete_pause", ad.ad_id, "done", None, None)
         return job_id
 
@@ -432,13 +534,28 @@ class ActionService:
             await db.commit()
             return cursor.rowcount == 1
 
+    async def retry_deletion_job(self, job_id: str, *, user_id: int, role: UserRole) -> bool:
+        """Resume a manually held job; its original key and withdrawal parameters remain intact."""
+        self._require_writes(role)
+        async with connect(self.settings.database_path) as db:
+            cursor = await db.execute(
+                "UPDATE deletion_jobs SET state='unknown',run_after=?,attempts=0 "
+                "WHERE id=? AND user_id=? AND state='manual_review'",
+                (int(time.time()), job_id, user_id),
+            )
+            await db.commit()
+            return cursor.rowcount == 1
+
     async def run_deletion_jobs(self) -> list[dict[str, Any]]:
         """پردازش کارهای موعدرسیده؛ برداشت ناموفق هرگز به حذف منجر نمی‌شود."""
+
+        if self.settings.read_only:
+            return []
 
         now = int(time.time())
         async with connect(self.settings.database_path) as db:
             cursor = await db.execute(
-                "SELECT * FROM deletion_jobs WHERE state IN ('pausing','waiting','withdrawing','deleting','unknown') "
+                "SELECT * FROM deletion_jobs WHERE state IN ('pausing','waiting','checking','withdrawing','deleting','unknown') "
                 "AND run_after <= ? ORDER BY run_after LIMIT 20",
                 (now,),
             )
@@ -462,21 +579,19 @@ class ActionService:
                         await self._set_delete_job(job_id, "done", now, None)
                         notifications.append({"user_id": user_id, "ad_id": ad_id, "state": "done"})
                     else:
-                        await self._retry_delete_job(job, now, error.code)
+                        await self._retry_delete_job(job, now, error.code, notifications)
                     continue
-                if ad.is_paused is not True and ad.status != "stopped":
+                if ad.is_paused is not True or ad.activate_date is not None:
                     try:
                         await self.client.call(
                             "editAd",
                             {
                                 "ad_id": ad_id,
                                 "is_paused": True,
-                                "activate_date": None,
-                                "deactivate_date": None,
                             },
                         )
                     except AdsApiUnavailable:
-                        await self._retry_delete_job(job, now, "NETWORK_ERROR")
+                        await self._retry_delete_job(job, now, "NETWORK_ERROR", notifications)
                         continue
                     except AdsApiError as error:
                         await self._set_delete_job(job_id, "failed", now, error.code)
@@ -492,7 +607,7 @@ class ActionService:
                             }
                         )
                         continue
-                await self._set_delete_job(job_id, "waiting", now + 660, None)
+                await self._set_delete_job(job_id, "waiting", int(time.time()) + 660, None)
                 await self._audit(user_id, "delete_pause", ad_id, "done", None, None)
                 continue
             try:
@@ -502,22 +617,87 @@ class ActionService:
                     await self._set_delete_job(job_id, "done", now, None)
                     notifications.append({"user_id": user_id, "ad_id": ad_id, "state": "done"})
                 else:
-                    await self._retry_delete_job(job, now, error.code)
+                    await self._retry_delete_job(job, now, error.code, notifications)
                 continue
-            if ad.is_paused is False or (ad.is_paused is None and ad.status == "active"):
+            if ad.is_paused is not True or ad.activate_date is not None:
                 await self._set_delete_job(job_id, "cancelled", now, "AD_REACTIVATED")
                 notifications.append({"user_id": user_id, "ad_id": ad_id, "state": "cancelled"})
                 continue
             if ad.remaining_budget is None:
-                await self._set_delete_job(job_id, "failed", now, "BUDGET_UNKNOWN")
-                await self._audit(user_id, "delete_withdraw", ad_id, "failed", None, "BUDGET_UNKNOWN")
+                uncertain_withdrawal = (
+                    job.get("withdraw_started_at") is not None
+                    or job_state == "withdrawing"
+                    or job.get("error_code") in {"WITHDRAW_UNKNOWN", "WITHDRAW_DETAILS_UNKNOWN"}
+                )
+                error_code = (
+                    "WITHDRAW_DETAILS_UNKNOWN"
+                    if uncertain_withdrawal and job.get("withdraw_amount") is None
+                    else "BUDGET_UNKNOWN"
+                )
+                await self._set_delete_job(
+                    job_id, "manual_review" if uncertain_withdrawal else "failed", now, error_code
+                )
+                await self._audit(
+                    user_id,
+                    "delete_withdraw",
+                    ad_id,
+                    "unknown" if uncertain_withdrawal else "failed",
+                    None,
+                    error_code,
+                )
                 notifications.append(
-                    {"user_id": user_id, "ad_id": ad_id, "state": "failed", "error": "BUDGET_UNKNOWN"}
+                    {
+                        "user_id": user_id,
+                        "ad_id": ad_id,
+                        "state": "unknown" if uncertain_withdrawal else "failed",
+                        "error": error_code,
+                    }
                 )
                 continue
             if ad.remaining_budget > 0:
-                withdrawn_amount = format(ad.remaining_budget, "f")
-                await self._set_delete_job(job_id, "withdrawing", now + 60, None)
+                saved_amount = job.get("withdraw_amount")
+                started_at = job.get("withdraw_started_at")
+                if saved_amount is None and (
+                    job_state == "withdrawing"
+                    or job.get("error_code") in {"WITHDRAW_UNKNOWN", "WITHDRAW_DETAILS_UNKNOWN"}
+                ):
+                    await self._set_delete_job(
+                        job_id, "manual_review", now, "WITHDRAW_DETAILS_UNKNOWN"
+                    )
+                    notifications.append(
+                        {
+                            "user_id": user_id,
+                            "ad_id": ad_id,
+                            "state": "unknown",
+                            "error": "WITHDRAW_DETAILS_UNKNOWN",
+                        }
+                    )
+                    continue
+                if saved_amount is not None and (
+                    started_at is None or now - int(started_at) >= 86400
+                ):
+                    await self._set_delete_job(job_id, "manual_review", now, "WITHDRAW_KEY_EXPIRED")
+                    notifications.append(
+                        {
+                            "user_id": user_id,
+                            "ad_id": ad_id,
+                            "state": "unknown",
+                            "error": "WITHDRAW_KEY_EXPIRED",
+                        }
+                    )
+                    continue
+                withdrawn_amount = (
+                    str(saved_amount)
+                    if saved_amount is not None
+                    else format(ad.remaining_budget, "f")
+                )
+                async with connect(self.settings.database_path) as db:
+                    await db.execute(
+                        "UPDATE deletion_jobs SET state='withdrawing',run_after=?,error_code=NULL, "
+                        "withdraw_amount=?,withdraw_started_at=COALESCE(withdraw_started_at,?) WHERE id=?",
+                        (now + 120, withdrawn_amount, now, job_id),
+                    )
+                    await db.commit()
                 try:
                     await self.client.call(
                         "decreaseAdBudget",
@@ -525,25 +705,54 @@ class ActionService:
                         idempotency_key=key,
                     )
                 except AdsApiUnavailable:
-                    await self._retry_delete_job(job, now, "WITHDRAW_UNKNOWN")
+                    await self._audit(
+                        user_id,
+                        "delete_withdraw",
+                        ad_id,
+                        "unknown",
+                        withdrawn_amount,
+                        "NETWORK_ERROR",
+                    )
+                    await self._retry_delete_job(job, now, "WITHDRAW_UNKNOWN", notifications)
                     continue
                 except AdsApiError as error:
-                    await self._set_delete_job(job_id, "failed", now, error.code)
+                    uncertain = error.code == "IDEMPOTENT_PARAM_MISMATCH"
+                    await self._set_delete_job(
+                        job_id, "manual_review" if uncertain else "failed", now, error.code
+                    )
                     await self._audit(
                         user_id, "delete_withdraw", ad_id, "failed", withdrawn_amount, error.code
                     )
                     notifications.append(
-                        {"user_id": user_id, "ad_id": ad_id, "state": "failed", "error": error.code}
+                        {
+                            "user_id": user_id,
+                            "ad_id": ad_id,
+                            "state": "unknown" if uncertain else "failed",
+                            "error": error.code,
+                        }
                     )
                     continue
                 try:
                     ad = await self._read_ad(ad_id)
                 except AdsApiError as error:
-                    await self._retry_delete_job(job, now, error.code)
+                    await self._retry_delete_job(job, now, error.code, notifications)
+                    continue
+                if ad.is_paused is not True or ad.activate_date is not None:
+                    await self._set_delete_job(
+                        job_id, "cancelled", int(time.time()), "AD_REACTIVATED"
+                    )
+                    notifications.append({"user_id": user_id, "ad_id": ad_id, "state": "cancelled"})
                     continue
                 if ad.remaining_budget is None or ad.remaining_budget > 0:
-                    error_code = "BUDGET_UNKNOWN" if ad.remaining_budget is None else "BUDGET_REMAINS"
-                    await self._set_delete_job(job_id, "failed", now, error_code)
+                    error_code = (
+                        "BUDGET_UNKNOWN" if ad.remaining_budget is None else "BUDGET_REMAINS"
+                    )
+                    await self._set_delete_job(
+                        job_id,
+                        "manual_review" if ad.remaining_budget is None else "failed",
+                        now,
+                        error_code,
+                    )
                     await self._audit(
                         user_id, "delete_withdraw", ad_id, "unknown", withdrawn_amount, error_code
                     )
@@ -551,7 +760,7 @@ class ActionService:
                         {
                             "user_id": user_id,
                             "ad_id": ad_id,
-                            "state": "failed",
+                            "state": "unknown" if ad.remaining_budget is None else "failed",
                             "error": error_code,
                         }
                     )
@@ -568,6 +777,7 @@ class ActionService:
             try:
                 await self.client.call("deleteAd", {"ad_id": ad_id}, retry=False)
             except AdsApiUnavailable:
+                await self._audit(user_id, "delete_ad", ad_id, "unknown", None, "NETWORK_ERROR")
                 # بررسی وضعیت قبل از هر ارسال دوباره، چون deleteAd فاقد retry خودکار است.
                 try:
                     await self._read_ad(ad_id)
@@ -576,9 +786,10 @@ class ActionService:
                         await self._set_delete_job(job_id, "done", now, None)
                         notifications.append({"user_id": user_id, "ad_id": ad_id, "state": "done"})
                         continue
-                await self._retry_delete_job(job, now, "DELETE_UNKNOWN")
+                await self._retry_delete_job(job, now, "DELETE_UNKNOWN", notifications)
                 continue
             except AdsApiError as error:
+                await self._audit(user_id, "delete_ad", ad_id, "failed", None, error.code)
                 attempts = int(job["attempts"]) + 1
                 if attempts < 3 and error.code in {"AD_NOT_INACTIVE", "AD_ACTIVE", "AD_NOT_READY"}:
                     await self._set_delete_job(
@@ -595,18 +806,23 @@ class ActionService:
             notifications.append({"user_id": user_id, "ad_id": ad_id, "state": "done"})
         return notifications
 
-    async def reconcile_unknown_actions(self) -> list[dict[str, Any]]:
+    async def reconcile_unknown_actions(
+        self, *, recover_interrupted: bool = False
+    ) -> list[dict[str, Any]]:
         now = int(time.time())
         async with connect(self.settings.database_path) as db:
-            await db.execute(
-                "UPDATE pending_actions SET status='unknown',error_code='PROCESS_RESTARTED' "
-                "WHERE status='executing'"
-            )
+            if recover_interrupted:
+                await db.execute(
+                    "UPDATE pending_actions SET status='unknown',error_code='PROCESS_RESTARTED' "
+                    "WHERE status='executing'"
+                )
             cursor = await db.execute(
                 "SELECT * FROM pending_actions WHERE status='unknown' ORDER BY created_at LIMIT 100"
             )
             rows = [dict(row) for row in await cursor.fetchall()]
             await db.commit()
+        if self.settings.read_only:
+            return []
         alerts: list[dict[str, Any]] = []
         for row in rows:
             action_id = str(row["id"])
@@ -695,7 +911,10 @@ class ActionService:
         if not isinstance(raw, Mapping):
             raise AdsApiError("AD_NOT_FOUND")
         try:
-            return Ad.model_validate(raw)
+            ad = Ad.model_validate(raw)
+            if ad.ad_id != ad_id:
+                raise AdsApiError("INVALID_AD_DATA")
+            return ad
         except ValidationError:
             raise AdsApiError("INVALID_AD_DATA") from None
 
@@ -704,7 +923,8 @@ class ActionService:
 
         async with connect(self.settings.database_path) as db:
             cursor = await db.execute(
-                "UPDATE deletion_jobs SET run_after=? WHERE id=? AND state=? AND run_after<=?",
+                "UPDATE deletion_jobs SET run_after=?,state=CASE WHEN state='waiting' THEN 'checking' ELSE state END "
+                "WHERE id=? AND state=? AND run_after<=?",
                 (now + 120, job["id"], job["state"], now),
             )
             await db.commit()
@@ -731,10 +951,20 @@ class ActionService:
                 )
             await db.commit()
 
-    async def _retry_delete_job(self, job: dict[str, Any], now: int, error_code: str) -> None:
+    async def _retry_delete_job(
+        self, job: dict[str, Any], now: int, error_code: str, notifications: list[dict[str, Any]]
+    ) -> None:
         attempts = int(job["attempts"]) + 1
         if attempts >= 5:
-            await self._set_delete_job(str(job["id"]), "failed", now, error_code, attempts)
+            await self._set_delete_job(str(job["id"]), "manual_review", now, error_code, attempts)
+            notifications.append(
+                {
+                    "user_id": int(job["user_id"]),
+                    "ad_id": int(job["ad_id"]),
+                    "state": "unknown",
+                    "error": error_code,
+                }
+            )
         else:
             await self._set_delete_job(
                 str(job["id"]), "unknown", now + min(60 * 2**attempts, 1800), error_code, attempts
@@ -775,6 +1005,23 @@ class ActionService:
             )
             await db.commit()
             return cursor.rowcount == 1
+
+    async def status(self, action_id: str, *, user_id: int) -> str | None:
+        async with connect(self.settings.database_path) as db:
+            await db.execute(
+                "UPDATE pending_actions SET status='expired' WHERE id=? AND user_id=? "
+                "AND status='pending' AND expires_at<=?",
+                (action_id, user_id, int(time.time())),
+            )
+            cursor = await db.execute(
+                "SELECT status FROM pending_actions WHERE id=? AND user_id=?",
+                (action_id, user_id),
+            )
+            row = await cursor.fetchone()
+            await db.commit()
+        if row is None:
+            return None
+        return str(row["status"])
 
     async def execute(self, action_id: str, *, user_id: int, role: UserRole) -> str:
         self._require_writes(role)
@@ -821,10 +1068,14 @@ class ActionService:
                     raise AdsApiError("AD_CHANGED")
                 if current.is_paused != payload.get("expected_is_paused"):
                     raise AdsApiError("AD_CHANGED")
-                if action_kind == "decrease_budget" and current.remaining_budget is not None:
+                if action_kind == "decrease_budget":
+                    if current.remaining_budget is None:
+                        raise AdsApiError("BUDGET_UNKNOWN")
                     if Decimal(str(payload["amount"])) > current.remaining_budget:
                         raise AdsApiError("AMOUNT_EXCEEDS_AD_BUDGET")
-                    if current.is_paused is not True and current.status != "stopped":
+                    if (
+                        current.is_paused is not True and current.status != "stopped"
+                    ) or current.activate_date is not None:
                         raise AdsApiError("AD_MUST_BE_INACTIVE")
                 if action_kind == "increase_budget":
                     account = await self.client.get_current_account()
@@ -866,7 +1117,6 @@ class ActionService:
             raise AdsApiError("AD_REQUIRED")
         if kind in {"pause", "resume"}:
             params: dict[str, Any] = {"ad_id": ad_id, "is_paused": kind == "pause"}
-            params.update({"activate_date": None, "deactivate_date": None})
             return await self.client.call("editAd", params)
         if kind == "edit_ad":
             params = {"ad_id": ad_id, **payload["changes"]}
@@ -895,10 +1145,28 @@ class ActionService:
         now = int(time.time())
         amount = payload.get("amount")
         async with connect(self.settings.database_path) as db:
-            await db.execute(
-                "UPDATE pending_actions SET status=?, error_code=? WHERE id=? AND status='executing'",
+            updated = await db.execute(
+                "UPDATE pending_actions SET status=?, error_code=? WHERE id=? AND status IN ('executing','unknown')",
                 (result, error_code, action_id),
             )
+            if updated.rowcount != 1:
+                await db.rollback()
+                return
+            if result in {"done", "failed"}:
+                cursor = await db.execute(
+                    "SELECT data_json FROM drafts WHERE user_id=?", (user_id,)
+                )
+                draft = await cursor.fetchone()
+                if draft is not None:
+                    raw = str(draft["data_json"])
+                    try:
+                        draft_data = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError):
+                        draft_data = None
+                    if isinstance(draft_data, dict) and draft_data.get("action_id") == action_id:
+                        await db.execute(
+                            "DELETE FROM drafts WHERE user_id=? AND data_json=?", (user_id, raw)
+                        )
             await db.execute(
                 "INSERT INTO audit_log(at,user_id,action,ad_id,amount,result,detail_json) "
                 "VALUES(?,?,?,?,?,?,?)",
@@ -937,13 +1205,15 @@ async def _recent_topups(db: Any, since: int) -> Decimal:
     audited_ids: set[str] = set()
     total = Decimal(0)
     for row in rows:
-        total += Decimal(str(row["amount"]))
         try:
             action_id = json.loads(row["detail_json"]).get("action_id")
         except (json.JSONDecodeError, TypeError, AttributeError):
             action_id = None
         if action_id:
+            if str(action_id) in audited_ids:
+                continue
             audited_ids.add(str(action_id))
+        total += Decimal(str(row["amount"]))
     cursor = await db.execute(
         "SELECT id,payload_json FROM pending_actions WHERE kind IN ('increase_budget','create_ad') "
         "AND status IN ('pending','executing','unknown') AND created_at >= ?",

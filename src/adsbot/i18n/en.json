@@ -120,7 +120,7 @@
   "error_ACTION_UNSUPPORTED": "This action is not supported.",
   "action_reconciled_done": "Operation {action_id} was checked and had completed.",
   "action_reconcile_failed": "Operation {action_id} failed. Error: {error}",
-  "action_reconcile_unknown": "Operation {action_id} is still unknown. It will not be resent; check the account manually.",
+  "action_reconcile_unknown": "Operation {action_id} is still unknown. Check the account and do not submit the same change again until its outcome is known.",
   "error_AD_CHANGED": "The ad changed after preview. Read it again and prepare a new request.",
   "error_AD_MUST_BE_INACTIVE": "Budget withdrawal is available only for a paused ad.",
   "error_AD_NOT_INACTIVE_LONG_ENOUGH": "The ad must stay paused for at least 10 minutes. Pause it first.",
@@ -151,5 +151,9 @@
   "job_not_cancelled": "This job can no longer be cancelled.",
   "delete_completed": "Ad {ad_id} was deleted.",
   "delete_cancelled_by_reactivation": "Deletion for ad {ad_id} was cancelled because the ad was reactivated.",
-  "delete_failed_job": "Could not finish deleting ad {ad_id}. Error: {error}. The ad was not deleted; check its status."
+  "delete_failed_job": "Could not finish deleting ad {ad_id}. Error: {error}. The ad was not deleted; check its status.",
+  "delete_unknown_job": "The deletion job for ad {ad_id} has an unknown outcome: {error}. Check the account; the job remains in /jobs.",
+  "job_manual_review": "Manual review required",
+  "retry_job": "Recheck {ad_id}",
+  "job_retry_queued": "The job was queued for rechecking with its original key and amount."
 }

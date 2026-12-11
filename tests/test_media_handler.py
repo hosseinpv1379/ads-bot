@@ -6,11 +6,18 @@ from unittest.mock import AsyncMock
 
 from PIL import Image
 
-from adsbot.bot.handlers import unsupported_attachment, wizard_callback
+from adsbot.bot.handlers import (
+    _begin_edit,
+    _receive_wizard,
+    menu_callback,
+    unsupported_attachment,
+    wizard_callback,
+)
 from adsbot.config import Settings
 from adsbot.db.store import get_draft, initialize_database, save_draft, upsert_user
 from adsbot.domain.enums import UserRole
 from adsbot.services.actions import ActionService
+from adsbot.services.ads import AdsService
 
 
 class FakeMediaClient:
@@ -28,6 +35,20 @@ class FakeMediaClient:
     ) -> dict[str, str]:
         self.calls.append((method, params, multipart, retry))
         return {"photo_id": "uploaded-photo"}
+
+    async def get_ads_by_id(
+        self, ad_ids: list[int], *, return_target: bool = True
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "ad_id": ad_ids[0],
+                "title": "Test",
+                "status": "active",
+                "currency": "EUR",
+                "target": {"type": "channels"},
+                "remaining_budget": "1",
+            }
+        ]
 
 
 class FakeTelegramFile:
@@ -73,7 +94,11 @@ async def setup_media_context(
     bot = FakeBot(payload)
     context = SimpleNamespace(
         application=SimpleNamespace(
-            bot_data={"settings": settings, "actions_service": service}
+            bot_data={
+                "settings": settings,
+                "actions_service": service,
+                "ads_service": AdsService(client),
+            }
         ),
         user_data={"language": "fa", "role": role},
         bot=bot,
@@ -146,6 +171,78 @@ async def test_media_wizard_selection_uploads_document_and_saves_only_id(
     assert retry is False
 
 
+async def test_edit_photo_upload_prepares_confirmation_without_editing_ad(tmp_path: Path) -> None:
+    database_path = tmp_path / "adsbot.sqlite3"
+    context, bot, client = await setup_media_context(database_path)
+    query = SimpleNamespace(edit_message_text=AsyncMock())
+    await _begin_edit(make_callback_update(query), context, 44, "photo_id")
+    document = SimpleNamespace(file_id="image-id", file_size=len(bot.data))
+    message = make_message(document=document)
+    await unsupported_attachment(make_attachment_update(message), context)
+    draft = await get_draft(database_path, 10)
+    assert draft is not None and draft[0] == "edit_preview"
+    assert draft[1]["after"] == "uploaded-photo"
+    assert [call[0] for call in client.calls] == ["uploadAdPhoto"]
+
+
+async def test_back_from_edit_input_allows_selecting_another_field(tmp_path: Path) -> None:
+    database_path = tmp_path / "adsbot.sqlite3"
+    context, _, _ = await setup_media_context(database_path)
+    query = SimpleNamespace(edit_message_text=AsyncMock(), answer=AsyncMock(), data="ad:edit:44")
+    update = make_callback_update(query)
+    await _begin_edit(update, context, 44, "title")
+    await menu_callback(update, context)
+    assert await get_draft(database_path, 10) is None
+    await _begin_edit(update, context, 44, "text")
+    draft = await get_draft(database_path, 10)
+    assert draft is not None and draft[1]["field"] == "text"
+
+
+async def test_website_and_advanced_wizard_without_json(tmp_path: Path) -> None:
+    database_path = tmp_path / "adsbot.sqlite3"
+    context, _, client = await setup_media_context(database_path)
+    values = {
+        "title": "Demo",
+        "target_type": "users",
+        "target": {"type": "users", "country_codes": []},
+        "placement": "channel_post",
+        "promote_url": "https://example.com",
+        "text": "Text",
+        "cpm": "1",
+        "initial_budget": "0",
+        "daily_budget_limit": "0",
+        "currency": "EUR",
+    }
+    await save_draft(database_path, 10, "website_info", values)
+    query = SimpleNamespace(edit_message_text=AsyncMock())
+    callback = make_callback_update(query)
+    await wizard_callback(callback, context, "wiz:site:done")
+    assert (await get_draft(database_path, 10))[0] == "website_info"
+    message = make_message()
+    message.text = "Example site"
+    assert await _receive_wizard(make_attachment_update(message), context)
+    await wizard_callback(callback, context, "wiz:site:b:learn_more")
+    await wizard_callback(callback, context, "wiz:site:done")
+    stored = await get_draft(database_path, 10)
+    assert stored is not None and stored[0] == "media"
+    assert stored[1]["website_info"] == {"website_name": "Example site", "button": "learn_more"}
+    await save_draft(database_path, 10, "advanced", stored[1])
+    await wizard_callback(callback, context, "wiz:adv:f:3")
+    await wizard_callback(callback, context, "wiz:adv:pic")
+    await wizard_callback(callback, context, "wiz:adv:info")
+    message.text = "Additional details"
+    assert await _receive_wizard(make_attachment_update(message), context)
+    await wizard_callback(callback, context, "wiz:adv:done")
+    stored = await get_draft(database_path, 10)
+    assert stored is not None and stored[0] == "preview"
+    assert stored[1]["advanced"] == {
+        "impression_frequency": 3,
+        "show_userpic": True,
+        "additional_info": "Additional details",
+    }
+    assert "action_id" in stored[1] and client.calls == []
+
+
 async def test_read_only_media_attachment_never_downloads_or_uploads(
     tmp_path: Path,
 ) -> None:
@@ -170,4 +267,6 @@ async def test_read_only_media_attachment_never_downloads_or_uploads(
 
     assert bot.file_ids == []
     assert client.calls == []
-    assert message.reply_text.await_args.args[0] == "حالت فقط‌خواندنی روشن است؛ هیچ تغییری ارسال نشد."
+    assert (
+        message.reply_text.await_args.args[0] == "حالت فقط‌خواندنی روشن است؛ هیچ تغییری ارسال نشد."
+    )

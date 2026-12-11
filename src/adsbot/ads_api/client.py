@@ -1,8 +1,4 @@
-"""کلاینت async برای قرارداد API ثبت‌شده در plan.md.
-
-نام متدها و شکل درخواست بر اساس مرجع غیررسمی TeleAd است؛ تا زمان تطبیق با
-مستندات رسمی، همهٔ فرض‌ها در docs/API_ASSUMPTIONS.md نگه‌داری می‌شوند.
-"""
+"""کلاینت async برای Telegram Ads API و قرارداد ثبت‌شده در plan.md."""
 
 import asyncio
 import json
@@ -128,11 +124,14 @@ class AdsApiClient:
             for attempt in range(attempts):
                 try:
                     response = await self._send(method, body, multipart, request_headers)
-                    return self._unwrap(response)
+                    result = self._unwrap(response)
+                    if not method.startswith("get"):
+                        _validate_write_response(method, body, result)
+                    return result
                 except AdsApiError as error:
                     wait = self._flood_wait_seconds(error.code)
-                    if wait is not None and attempt + 1 < attempts:
-                        await asyncio.sleep(min(wait, 60))
+                    if wait is not None and should_retry and attempt + 1 < attempts:
+                        await asyncio.sleep(wait)
                         continue
                     if (
                         error.code == "IDEMPOTENT_REQUEST_IN_PROGRESS"
@@ -142,8 +141,20 @@ class AdsApiClient:
                         await asyncio.sleep((2**attempt) * 0.4 + random.random() * 0.25)
                         continue
                     if not should_retry or not error.retryable or attempt + 1 >= attempts:
+                        if not method.startswith("get") and (
+                            error.code.startswith("HTTP_5")
+                            or error.code
+                            in {
+                                "HTTP_408",
+                                "INVALID_JSON",
+                                "INVALID_RESPONSE",
+                                "RESULT_MISSING",
+                                "IDEMPOTENT_REQUEST_IN_PROGRESS",
+                            }
+                        ):
+                            raise AdsApiUnavailable(error.code) from None
                         raise
-                except (httpx.TimeoutException, httpx.NetworkError) as error:
+                except httpx.TransportError as error:
                     if not should_retry or attempt + 1 >= attempts:
                         raise AdsApiUnavailable(type(error).__name__.upper()) from None
                 await asyncio.sleep((2**attempt) * 0.4 + random.random() * 0.25)
@@ -168,7 +179,7 @@ class AdsApiClient:
                 response = await self._client.post(
                     f"/{method}", data=body, files=multipart, headers=headers
                 )
-        except (httpx.TimeoutException, httpx.NetworkError):
+        except httpx.TransportError:
             raise
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After", "")
@@ -207,13 +218,14 @@ class AdsApiClient:
         return await self.call("getCurrentAccount")
 
     async def get_ads_list(
-        self, *, offset: int | str = 0, limit: int = 100, return_target: bool = False
+        self, *, offset: str | None = None, limit: int = 100, return_target: bool = False
     ) -> Any:
         if not 1 <= limit <= 100:
             raise AdsApiError("LIMIT_INVALID")
-        return await self.call(
-            "getAdsList", {"offset": offset, "limit": limit, "return_target": return_target}
-        )
+        params: dict[str, Any] = {"limit": limit, "return_target": return_target}
+        if offset is not None:
+            params["offset"] = offset
+        return await self.call("getAdsList", params)
 
     async def get_ads_by_id(self, ad_ids: Sequence[int], *, return_target: bool = True) -> Any:
         if not ad_ids:
@@ -254,6 +266,34 @@ def _validate_stats_window(from_time: int, to_time: int, interval: int) -> None:
         raise AdsApiError("STATS_WINDOW_INVALID")
     if (to_time - from_time + interval - 1) // interval > 1000:
         raise AdsApiError("STATS_WINDOW_TOO_LARGE")
+
+
+def _validate_write_response(method: str, body: Mapping[str, Any], result: Any) -> None:
+    if method == "deleteAd":
+        if result is not True:
+            raise AdsApiError("INVALID_RESPONSE")
+        return
+    media_keys = {
+        "uploadAdPhoto": "photo_id",
+        "uploadAdVideo": "video_id",
+        "uploadWebsitePhoto": "photo_id",
+    }
+    if method in media_keys:
+        if (
+            not isinstance(result, Mapping)
+            or not isinstance(result.get(media_keys[method]), str)
+            or not result[media_keys[method]].strip()
+        ):
+            raise AdsApiError("INVALID_RESPONSE")
+        return
+    if not isinstance(result, Mapping):
+        raise AdsApiError("INVALID_RESPONSE")
+    ad_id = result.get("ad_id")
+    if isinstance(ad_id, bool) or not isinstance(ad_id, int) or ad_id <= 0:
+        raise AdsApiError("INVALID_RESPONSE")
+    expected_id = body.get("ad_id")
+    if expected_id is not None and ad_id != expected_id:
+        raise AdsApiError("INVALID_RESPONSE")
 
 
 def _wire_money_values(method: str, params: dict[str, Any]) -> dict[str, Any]:

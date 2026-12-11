@@ -174,7 +174,11 @@ def ad_detail(ad: Ad, language: str, *, is_admin: bool) -> InlineKeyboardMarkup:
         )
     rows.extend(
         [
-            [InlineKeyboardButton(_label(language, "ad_stats"), callback_data=f"ad:s:{ad.ad_id}")],
+            [
+                InlineKeyboardButton(
+                    _label(language, "ad_stats"), callback_data=f"ad:s:{ad.ad_id}:7d"
+                )
+            ],
             [
                 InlineKeyboardButton(
                     _label(language, "ad_transactions"),
@@ -236,6 +240,7 @@ def wizard_choices(step: str, language: str) -> InlineKeyboardMarkup:
             ("always", ("همیشه فعال", "Always")),
             ("day", ("هر روز ۹ تا ۱۸", "Daily 09–18")),
             ("evening", ("هر روز ۱۸ تا ۲۴", "Daily 18–24")),
+            ("custom", ("انتخاب روز و ساعت", "Choose days and hours")),
         ]
         rows = [
             [
@@ -274,7 +279,7 @@ def wizard_choices(step: str, language: str) -> InlineKeyboardMarkup:
     else:
         rows = []
     footer = []
-    if step not in {"target_type", "placement"}:
+    if step != "title":
         footer.append(
             InlineKeyboardButton("قبلی" if language == "fa" else "Back", callback_data="wiz:back")
         )
@@ -294,6 +299,159 @@ def wizard_choices(step: str, language: str) -> InlineKeyboardMarkup:
         InlineKeyboardButton("لغو" if language == "fa" else "Cancel", callback_data="wiz:cancel")
     )
     rows.append(footer)
+    return InlineKeyboardMarkup(rows)
+
+
+def weekly_schedule_menu(
+    masks: list[int], day: int, language: str, *, viewer_timezone: bool, allow_viewer: bool
+) -> InlineKeyboardMarkup:
+    days = (
+        ("د", "س", "چ", "پ", "ج", "ش", "ی")
+        if language == "fa"
+        else ("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su")
+    )
+    rows = [
+        [
+            InlineKeyboardButton(
+                ("•" if index == day else "") + label, callback_data=f"wiz:week:d:{index}"
+            )
+            for index, label in enumerate(days)
+        ]
+    ]
+    for start in range(0, 24, 4):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{'✓' if masks[day] & (1 << hour) else '·'}{hour:02}",
+                    callback_data=f"wiz:week:h:{hour}",
+                )
+                for hour in range(start, start + 4)
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "همهٔ ساعت‌ها" if language == "fa" else "All hours", callback_data="wiz:week:all"
+            ),
+            InlineKeyboardButton(
+                "پاک‌کردن روز" if language == "fa" else "Clear day", callback_data="wiz:week:clear"
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "کپی روز در هفته" if language == "fa" else "Copy day to week",
+                callback_data="wiz:week:copy",
+            )
+        ]
+    )
+    if allow_viewer:
+        label = (
+            ("زمان محلی بیننده" if language == "fa" else "Viewer timezone")
+            if viewer_timezone
+            else ("زمان منطقهٔ نصب" if language == "fa" else "Installation timezone")
+        )
+        rows.append([InlineKeyboardButton(label, callback_data="wiz:week:tz")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "تأیید" if language == "fa" else "Done", callback_data="wiz:week:done"
+            ),
+            InlineKeyboardButton(
+                "بازگشت" if language == "fa" else "Back", callback_data="wiz:week:back"
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def website_menu(language: str, selected: str | None) -> InlineKeyboardMarkup:
+    choices = [
+        ("", "پیش‌فرض", "Default"),
+        ("subscribe", "عضویت", "Subscribe"),
+        ("view", "مشاهده", "View"),
+        ("read", "مطالعه", "Read"),
+        ("learn_more", "اطلاعات بیشتر", "Learn more"),
+        ("download", "دانلود", "Download"),
+        ("open", "بازکردن", "Open"),
+        ("sign_up", "ثبت‌نام", "Sign up"),
+        ("buy", "خرید", "Buy"),
+        ("order", "سفارش", "Order"),
+        ("play", "بازی", "Play"),
+        ("try", "امتحان", "Try"),
+        ("leave_request", "ثبت درخواست", "Leave request"),
+    ]
+    buttons = [
+        InlineKeyboardButton(
+            ("✓ " if key == (selected or "") else "") + (fa if language == "fa" else en),
+            callback_data=f"wiz:site:b:{key or 'default'}",
+        )
+        for key, fa, en in choices
+    ]
+    rows = [buttons[index : index + 3] for index in range(0, len(buttons), 3)]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "ادامه" if language == "fa" else "Continue", callback_data="wiz:site:done"
+            ),
+            InlineKeyboardButton(
+                "رد کردن" if language == "fa" else "Skip", callback_data="wiz:skip"
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("قبلی" if language == "fa" else "Back", callback_data="wiz:back"),
+            InlineKeyboardButton(
+                "لغو" if language == "fa" else "Cancel", callback_data="wiz:cancel"
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def advanced_menu(language: str, frequency: int | None, userpic: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                ("✓ " if frequency == value else "") + str(value),
+                callback_data=f"wiz:adv:f:{value}",
+            )
+            for value in range(1, 5)
+        ]
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                ("✓ " if userpic else "▫️ ")
+                + ("نمایش تصویر" if language == "fa" else "Show picture"),
+                callback_data="wiz:adv:pic",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "اطلاعات تکمیلی" if language == "fa" else "Additional info",
+                callback_data="wiz:adv:info",
+            ),
+            InlineKeyboardButton(
+                "پاک‌کردن" if language == "fa" else "Clear", callback_data="wiz:adv:clear"
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "ادامه" if language == "fa" else "Continue", callback_data="wiz:adv:done"
+            ),
+            InlineKeyboardButton("قبلی" if language == "fa" else "Back", callback_data="wiz:back"),
+            InlineKeyboardButton(
+                "لغو" if language == "fa" else "Cancel", callback_data="wiz:cancel"
+            ),
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
@@ -320,6 +478,28 @@ def stats_menu(language: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def ad_stats_menu(ad_id: int, period: str, language: str) -> InlineKeyboardMarkup:
+    choices = (("۲۴ساعت", "24h", "24h"), ("۷روز", "7d", "7d"), ("۳۰روز", "30d", "30d"))
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    ("✓ " if key == period else "") + (fa if language == "fa" else en),
+                    callback_data=f"ad:s:{ad_id}:{key}",
+                )
+                for fa, en, key in choices
+            ],
+            [
+                InlineKeyboardButton(
+                    "دریافت CSV" if language == "fa" else "Download CSV",
+                    callback_data=f"ad:csv:{ad_id}:{period}",
+                )
+            ],
+            [InlineKeyboardButton(translate(language, "back"), callback_data=f"ad:v:{ad_id}")],
+        ]
+    )
+
+
 def edit_fields(ad_id: int, language: str) -> InlineKeyboardMarkup:
     fields = [
         ("title", ("عنوان", "Title")),
@@ -330,6 +510,14 @@ def edit_fields(ad_id: int, language: str) -> InlineKeyboardMarkup:
         ("impression_frequency", ("تکرار نمایش", "Frequency")),
         ("show_userpic", ("نمایش تصویر", "Show picture")),
         ("additional_info", ("اطلاعات تکمیلی", "Extra info")),
+        ("website_name", ("نام سایت", "Website name")),
+        ("button", ("دکمه", "Button")),
+        ("photo_id", ("عکس تبلیغ", "Ad photo")),
+        ("video_id", ("ویدئوی تبلیغ", "Ad video")),
+        ("website_photo_id", ("عکس سایت", "Website photo")),
+        ("schedule", ("زمان‌بندی", "Schedule")),
+        ("activate_date", ("تاریخ شروع", "Activation date")),
+        ("deactivate_date", ("تاریخ پایان", "Deactivation date")),
     ]
     rows = [
         [
@@ -377,7 +565,7 @@ def _label(language: str, key: str) -> str:
         "increase": ("➕ شارژ", "➕ Add budget"),
         "decrease": ("➖ برداشت", "➖ Withdraw"),
         "submit_review": ("ارسال برای بررسی", "Submit for review"),
-        "ad_stats": ("آمار ۷ روز", "7-day stats"),
+        "ad_stats": ("آمار", "Statistics"),
         "ad_transactions": ("تراکنش‌ها", "Transactions"),
         "delete": ("🗑 حذف با تأخیر", "🗑 Delete with delay"),
         "edit": ("✏️ ویرایش", "✏️ Edit"),

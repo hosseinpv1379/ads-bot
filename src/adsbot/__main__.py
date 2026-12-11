@@ -13,8 +13,8 @@ from adsbot.ads_api import AdsApiClient
 from adsbot.bot.commands import sync_command_menu
 from adsbot.bot.handlers import register_handlers
 from adsbot.config import Settings
-from adsbot.diagnostics import traceback_frames
 from adsbot.db.store import get_user_language, initialize_database
+from adsbot.diagnostics import traceback_frames
 from adsbot.i18n import translate
 from adsbot.services.actions import ActionService
 from adsbot.services.ads import AdsService
@@ -64,7 +64,7 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
         actions = application.bot_data.get("actions_service")
         if isinstance(actions, ActionService):
             try:
-                result = await actions.reconcile_unknown_actions()
+                result = await actions.reconcile_unknown_actions(recover_interrupted=True)
                 await notify_reconciled(application, settings, result)
             except Exception as error:
                 _log_job_error("بازیابی وضعیت عملیات", error)
@@ -107,14 +107,22 @@ async def run_deletion_jobs(context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as error:
         _log_job_error("اجرای کارهای حذف", error)
         return
+    finally:
+        service = application.bot_data.get("ads_service")
+        if isinstance(service, AdsService):
+            service.invalidate()
     for item in notifications:
         user_id = int(str(item["user_id"]))
+        if settings.role_for(user_id) is None:
+            continue
         language = await get_user_language(settings.database_path, user_id, settings.default_lang)
         state = str(item["state"])
         if state == "done":
             key = "delete_completed"
         elif state == "cancelled":
             key = "delete_cancelled_by_reactivation"
+        elif state == "unknown":
+            key = "delete_unknown_job"
         else:
             key = "delete_failed_job"
         try:
@@ -137,6 +145,10 @@ async def run_reconciliation(context: ContextTypes.DEFAULT_TYPE) -> None:
         await notify_reconciled(application, settings, notifications)
     except Exception as error:
         _log_job_error("بازیابی وضعیت عملیات", error)
+    finally:
+        service = application.bot_data.get("ads_service")
+        if isinstance(service, AdsService):
+            service.invalidate()
 
 
 async def notify_reconciled(
@@ -146,6 +158,8 @@ async def notify_reconciled(
 ) -> None:
     for item in notifications:
         user_id = int(str(item["user_id"]))
+        if settings.role_for(user_id) is None:
+            continue
         language = await get_user_language(settings.database_path, user_id, settings.default_lang)
         state = str(item["state"])
         key = {
@@ -177,6 +191,8 @@ async def run_watch_ads(context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     for event in events:
         for user_id in recipients:
+            if settings.role_for(user_id) is None:
+                continue
             language = await get_user_language(
                 settings.database_path, user_id, settings.default_lang
             )
@@ -190,13 +206,15 @@ async def run_watch_ads(context: ContextTypes.DEFAULT_TYPE) -> None:
                     currency=event["currency"],
                 )
             else:
+                before = translate(language, f"status_{event['before']}")
+                after = translate(language, f"status_{event['after']}")
                 text = translate(
                     language,
                     "alert_status",
                     ad_id=event["ad_id"],
                     title=event["title"],
-                    before=translate(language, f"status_{event['before']}"),
-                    after=translate(language, f"status_{event['after']}"),
+                    before=event["before"] if before == f"status_{event['before']}" else before,
+                    after=event["after"] if after == f"status_{event['after']}" else after,
                 )
             try:
                 await application.bot.send_message(chat_id=user_id, text=text)
@@ -217,6 +235,8 @@ async def run_daily_report(context: ContextTypes.DEFAULT_TYPE) -> None:
         _log_job_error("گزارش روزانه", error)
         return
     for user_id in recipients:
+        if settings.role_for(user_id) is None:
+            continue
         language = await get_user_language(settings.database_path, user_id, settings.default_lang)
         text = translate(
             language,

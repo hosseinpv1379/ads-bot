@@ -81,3 +81,37 @@ def test_response_models_accept_optional_fields_and_unknown_statuses() -> None:
     assert AdStatus.ACTIVE.value == "active"
     assert Placement.CHANNEL_POST.value == "channel_post"
     assert TargetType.SEARCH.value == "search"
+
+
+@pytest.mark.parametrize(
+    ("raw", "field", "expected"),
+    [
+        (
+            {"type": "channels", "languages": [{"language_code": "fa", "name": "Persian"}]},
+            "language_codes",
+            ["fa"],
+        ),
+        (
+            {
+                "type": "users",
+                "countries": [{"country_code": "IR", "name": "Iran"}],
+                "locations": [{"location_id": 4, "name": "Tehran"}],
+            },
+            "location_ids",
+            [4],
+        ),
+        ({"type": "bots", "bots": [{"bot_id": 42, "title": "Bot"}]}, "bot_ids", [42]),
+        ({"type": "search", "search_queries": ["news"]}, "search_queries", ["news"]),
+    ],
+)
+def test_target_copy_converts_documented_api_objects(raw: dict, field: str, expected: list) -> None:
+    from adsbot.domain.targets import target_from_api
+
+    assert target_from_api(raw)[field] == expected
+
+
+def test_target_copy_never_silently_drops_audience_restrictions() -> None:
+    from adsbot.domain.targets import target_from_api
+
+    with pytest.raises(ValueError, match="Audience targeting"):
+        target_from_api({"type": "users", "countries": [], "audiences": [{"audience_id": 1}]})

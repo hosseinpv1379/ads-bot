@@ -51,7 +51,7 @@ class Ad(DomainModel):
     website_name: str | None = None
     website_photo: Media | None = None
     button: str | None = None
-    conversion_event_id: int | None = None
+    conversion_event_id: str | None = None
     additional_info: str | None = None
     show_userpic: bool | None = None
     impression_frequency: int | None = None

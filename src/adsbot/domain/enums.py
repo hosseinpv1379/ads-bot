@@ -2,6 +2,23 @@
 
 from enum import StrEnum
 
+BUTTON_TYPES = frozenset(
+    {
+        "subscribe",
+        "view",
+        "read",
+        "learn_more",
+        "download",
+        "open",
+        "sign_up",
+        "buy",
+        "order",
+        "play",
+        "try",
+        "leave_request",
+    }
+)
+
 
 class UserRole(StrEnum):
     ADMIN = "admin"

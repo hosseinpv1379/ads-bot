@@ -1,12 +1,11 @@
 """فرمان‌ها، کنترل دسترسی و جریان‌های کاربری ربات."""
 
-import csv
 import io
 import json
 import logging
 import time
-from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from datetime import datetime
+from decimal import Decimal
 from typing import Any, cast
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -27,21 +26,32 @@ from telegram.ext import (
 )
 
 from adsbot.ads_api import AdsApiError
+from adsbot.bot.audience import (
+    CATALOGS,
+    FIELDS,
+    audience_menu,
+    catalog_menu,
+    fields_for,
+    parse_field_value,
+)
 from adsbot.bot.commands import sync_command_menu
 from adsbot.bot.keyboards import (
     action_confirmation,
     ad_detail,
+    ad_stats_menu,
     ads_page,
+    advanced_menu,
     back_to_menu,
     edit_fields,
     edit_input_controls,
     main_menu,
     settings_menu,
     stats_menu,
+    website_menu,
+    weekly_schedule_menu,
     wizard_choices,
 )
 from adsbot.config import Settings
-from adsbot.diagnostics import traceback_frames
 from adsbot.db.store import (
     delete_draft,
     get_draft,
@@ -52,7 +62,8 @@ from adsbot.db.store import (
     set_user_language,
     upsert_user,
 )
-from adsbot.domain.enums import UserRole
+from adsbot.diagnostics import traceback_frames
+from adsbot.domain.enums import BUTTON_TYPES, UserRole
 from adsbot.domain.media import (
     MediaKind,
     MediaValidationError,
@@ -62,10 +73,11 @@ from adsbot.domain.media import (
 from adsbot.domain.models import Ad
 from adsbot.domain.money import MoneyKind, format_money, parse_decimal_input, validate_money
 from adsbot.domain.schedule import Schedule
-from adsbot.domain.targets import AdTarget
+from adsbot.domain.targets import AdTarget, target_from_api
 from adsbot.i18n import translate
 from adsbot.services.actions import ActionRejected, ActionService, editable_hash
 from adsbot.services.ads import AdsService
+from adsbot.services.stats import PERIODS, stats_csv, summarize_stats
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +223,18 @@ async def new_ad(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         if step == "preview":
             data = existing[1]
-            await _display_create_preview(update, context, data)
+            action_id = str(data.get("action_id", ""))
+            state = await _actions(context).status(action_id, user_id=user.id)
+            if state == "pending":
+                await _display_create_preview(update, context, data)
+            elif state in {"expired", "failed", "cancelled"}:
+                data.pop("action_id", None)
+                await _prepare_create_preview(update, context, data)
+            elif state == "done":
+                await delete_draft(_settings(context).database_path, user.id)
+                await _reply(update, context, "create_done")
+            else:
+                await _reply(update, context, "action_reconcile_unknown", action_id=action_id)
             return
     await _wizard_prompt(update, context, step)
 
@@ -286,6 +309,62 @@ async def _wizard_prompt(
             return
         stored = await get_draft(_settings(context).database_path, user.id)
         draft = stored[1] if stored is not None else {}
+    if step == "target_json" and draft is not None:
+        target = _audience_work(draft)
+        prompt = (
+            "تنظیمات مخاطب را انتخاب کنید و سپس ادامه را بزنید."
+            if language == "fa"
+            else "Choose audience settings, then press Continue."
+        )
+        await _respond(
+            update, context, prompt, reply_markup=audience_menu(target, language), edit=edit
+        )
+        return
+    if step == "schedule" and draft is not None and isinstance(draft.get("schedule_editor"), dict):
+        await _show_weekly_schedule(update, context, draft, edit=edit)
+        return
+    if step == "website_info" and draft is not None:
+        info = draft.get("website_info", {})
+        info = info if isinstance(info, dict) else {}
+        name, button = info.get("website_name", "—"), info.get("button")
+        prompt = (
+            f"نام سایت را بفرستید و دکمه را انتخاب کنید.\nنام فعلی: {name}"
+            if language == "fa"
+            else f"Send the website name and choose a button.\nCurrent name: {name}"
+        )
+        await _respond(
+            update,
+            context,
+            prompt,
+            reply_markup=website_menu(language, str(button) if button else None),
+            edit=edit,
+        )
+        return
+    if step == "advanced" and draft is not None:
+        advanced = draft.get("advanced", {})
+        advanced = advanced if isinstance(advanced, dict) else {}
+        info = advanced.get("additional_info") or "—"
+        prompt = (
+            f"تنظیمات اختیاری؛ ردیف اول تعداد نمایش روزانه است.\nاطلاعات تکمیلی: {info}"
+            if language == "fa"
+            else f"Optional settings; the first row is daily impression frequency.\nAdditional info: {info}"
+        )
+        if draft.get("advanced_input"):
+            prompt += "\n" + (
+                "متن اطلاعات تکمیلی را بفرستید (حداکثر ۶۴ نویسه)."
+                if language == "fa"
+                else "Send additional info (up to 64 characters)."
+            )
+        await _respond(
+            update,
+            context,
+            prompt,
+            reply_markup=advanced_menu(
+                language, advanced.get("impression_frequency"), bool(advanced.get("show_userpic"))
+            ),
+            edit=edit,
+        )
+        return
     currency = str((draft or {}).get("currency", "EUR"))
     prompt = _wizard_text(language, step)
     prompt = prompt.replace("{currency}", currency).replace(
@@ -416,12 +495,14 @@ async def _copy_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
     if _settings(context).read_only:
         await _respond(update, context, translate(language, "read_only"), edit=True)
         return
+    if await get_draft(_settings(context).database_path, user.id) is not None:
+        await _respond(update, context, translate(language, "edit_pending_exists"), edit=True)
+        return
     try:
         ad = await _ads(context).ad(ad_id)
         if ad.target is None or ad.currency is None or ad.cpm is None or ad.placement is None:
             raise ActionRejected("COPY_SOURCE_INCOMPLETE")
-        target = cast(AdTarget, TypeAdapter(cast(Any, AdTarget)).validate_python(ad.target))
-        target_data = target.model_dump(mode="json")
+        target_data = target_from_api(ad.target)
         suffix = " (copy)"
         title = ad.title
         while len((title + suffix).encode("utf-8")) > 128:
@@ -467,16 +548,6 @@ async def _copy_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
             params["additional_info"] = ad.additional_info
         if ad.schedule is not None:
             params["schedule"] = ad.schedule.model_dump(exclude_none=True)
-        if ad.activate_date is not None:
-            params["activate_date"] = ad.activate_date
-        if ad.deactivate_date is not None:
-            params["deactivate_date"] = ad.deactivate_date
-        action_id = await _actions(context).prepare_create(
-            user_id=user.id,
-            role=UserRole.ADMIN,
-            params=params,
-            currency=ad.currency,
-        )
     except (AdsApiError, ActionRejected, ValidationError, ValueError) as error:
         if isinstance(error, AdsApiError):
             code = error.code
@@ -487,7 +558,6 @@ async def _copy_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
         await _respond(update, context, _api_error_text(language, code), edit=True)
         return
     draft = {
-        "action_id": action_id,
         "title": params["title"],
         "target_type": target_data["type"],
         "target": target_data,
@@ -512,142 +582,99 @@ async def _copy_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
         },
         "source_ad_id": ad.ad_id,
     }
-    await save_draft(_settings(context).database_path, user.id, "preview", draft)
-    await _display_create_preview(update, context, draft, edit=True)
+    await save_draft(_settings(context).database_path, user.id, "placement", draft)
+    await _wizard_prompt(update, context, "placement", edit=True, data=draft)
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    language = _language(context)
     period = str(_user_data(context).get("stats_period", "7d"))
-    window, interval = {
-        "24h": (86400, 300),
-        "7d": (7 * 86400, 86400),
-        "30d": (30 * 86400, 86400),
-    }.get(period, (7 * 86400, 86400))
+    await _show_stats(update, context, period if period in PERIODS else "7d")
+
+
+async def _show_stats(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, period: str, ad_id: int | None = None
+) -> None:
+    language = _language(context)
+    window, interval = PERIODS[period]
     now = int(time.time())
-    from_time = now - window
     try:
-        rows = await _ads(context).account_stats(from_time, now, 86400)
-    except AdsApiError as error:
-        await _respond(update, context, _api_error_text(language, error.code))
+        service = _ads(context)
+        rows = (
+            await service.account_stats(now - window, now, interval)
+            if ad_id is None
+            else await service.ad_stats(ad_id, now - window, now, interval)
+        )
+        totals, spent, currency, lines = summarize_stats(rows)
+        if not currency:
+            currency = (await service.account()).currency
+        ctr = f"{100 * totals['clicks'] / totals['views']:.2f}%" if totals["views"] else "—"
+        text = translate(
+            language,
+            "stats_summary",
+            period=translate(language, f"period_{period}"),
+            views=totals["views"],
+            clicks=totals["clicks"],
+            opens=totals["opens"],
+            actions=totals["actions"],
+            ctr=ctr,
+            spent=format_money(spent, currency),
+            utc="UTC",
+        )
+        if ad_id is not None:
+            text = (f"تبلیغ {ad_id}\n" if language == "fa" else f"Ad {ad_id}\n") + text
+        if lines:
+            text += "\n\n" + "\n".join(lines[:31])
+    except (AdsApiError, ValueError) as error:
+        code = error.code if isinstance(error, AdsApiError) else "INVALID_STATS_DATA"
+        await _respond(
+            update, context, _api_error_text(language, code), edit=update.callback_query is not None
+        )
         return
-    totals = {key: 0 for key in ("views", "clicks", "opens", "actions")}
-    spent = Decimal(0)
-    currency = ""
-    lines: list[str] = []
-    for row in rows:
-        for key in totals:
-            try:
-                totals[key] += int(row.get(key, 0) or 0)
-            except (TypeError, ValueError):
-                continue
-        try:
-            spent += Decimal(str(row.get("spent_budget", 0) or 0))
-        except InvalidOperation:
-            pass
-        if row.get("currency"):
-            currency = str(row["currency"])
-        stamp = row.get("from_time")
-        try:
-            if stamp is None:
-                continue
-            date_label = datetime.fromtimestamp(int(str(stamp)), UTC).strftime("%Y-%m-%d")
-            lines.append(f"{date_label}: {row.get('views', 0)} / {row.get('clicks', 0)}")
-        except (ValueError, TypeError, OSError):
-            continue
-    if not currency:
-        try:
-            currency = (await _ads(context).account()).currency
-        except AdsApiError as error:
-            await _respond(update, context, _api_error_text(language, error.code))
-            return
-    ctr = f"{100 * totals['clicks'] / totals['views']:.2f}%" if totals["views"] else "—"
-    text = translate(
-        language,
-        "stats_summary",
-        period=translate(language, f"period_{period}"),
-        views=totals["views"],
-        clicks=totals["clicks"],
-        opens=totals["opens"],
-        actions=totals["actions"],
-        ctr=ctr,
-        spent=format_money(spent, currency),
-        utc="UTC",
-    )
-    if lines:
-        text += "\n\n" + "\n".join(lines[:30])
+    controls = stats_menu(language) if ad_id is None else ad_stats_menu(ad_id, period, language)
     await _respond(
-        update,
-        context,
-        text,
-        reply_markup=stats_menu(language),
-        edit=update.callback_query is not None,
+        update, context, text, reply_markup=controls, edit=update.callback_query is not None
     )
 
 
-async def _send_stats_csv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    chat = update.effective_chat
+async def _send_stats_csv(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    ad_id: int | None = None,
+    period: str | None = None,
+) -> None:
+    query, chat = update.callback_query, update.effective_chat
     if query is None or chat is None:
         return
     language = _language(context)
-    period = str(_user_data(context).get("stats_period", "7d"))
-    window, interval = {
-        "24h": (86400, 300),
-        "7d": (7 * 86400, 86400),
-        "30d": (30 * 86400, 86400),
-    }.get(period, (7 * 86400, 86400))
+    selected = period or str(_user_data(context).get("stats_period", "7d"))
+    if selected not in PERIODS:
+        return
+    window, interval = PERIODS[selected]
     now = int(time.time())
     try:
-        rows = await _ads(context).account_stats(now - window, now, interval)
+        service = _ads(context)
+        rows = (
+            await service.account_stats(now - window, now, interval)
+            if ad_id is None
+            else await service.ad_stats(ad_id, now - window, now, interval)
+        )
+        payload = io.BytesIO(stats_csv(rows))
+        prefix = "account" if ad_id is None else f"ad_{ad_id}"
+        await context.bot.send_document(
+            chat_id=chat.id,
+            document=InputFile(payload, filename=f"telegram_ads_{prefix}_{selected}.csv"),
+        )
     except AdsApiError as error:
         await _respond(update, context, _api_error_text(language, error.code), edit=True)
         return
-    stream = io.StringIO(newline="")
-    writer = csv.writer(stream)
-    writer.writerow(
-        [
-            "from_time_utc",
-            "to_time_utc",
-            "views",
-            "opens",
-            "clicks",
-            "actions",
-            "currency",
-            "spent_budget",
-        ]
-    )
-    for row in rows:
-        writer.writerow(
-            [
-                row.get(key, "")
-                for key in (
-                    "from_time",
-                    "to_time",
-                    "views",
-                    "opens",
-                    "clicks",
-                    "actions",
-                    "currency",
-                    "spent_budget",
-                )
-            ]
-        )
-    payload = io.BytesIO(stream.getvalue().encode("utf-8-sig"))
-    filename = f"telegram_ads_stats_{period}.csv"
-    try:
-        await context.bot.send_document(
-            chat_id=chat.id, document=InputFile(payload, filename=filename)
-        )
-        await _respond(
-            update,
-            context,
-            translate(language, "csv_sent"),
-            reply_markup=stats_menu(language),
-            edit=True,
-        )
-    except Exception:
+    except (TelegramError, OSError):
         await _respond(update, context, translate(language, "csv_failed"), edit=True)
+        return
+    controls = stats_menu(language) if ad_id is None else ad_stats_menu(ad_id, selected, language)
+    await _respond(
+        update, context, translate(language, "csv_sent"), reply_markup=controls, edit=True
+    )
 
 
 async def jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -668,13 +695,31 @@ async def jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines = [translate(language, "jobs_heading")]
     for item in items[:20]:
         deadline = datetime.fromtimestamp(int(item["run_after"]), tz).strftime("%Y-%m-%d %H:%M")
-        lines.append(f"{item['ad_id']} · {item['state']} · {deadline}")
+        if item["state"] == "manual_review":
+            lines.append(
+                f"{item['ad_id']} · {translate(language, 'job_manual_review')} · {item.get('error_code') or '—'}"
+            )
+        else:
+            lines.append(f"{item['ad_id']} · {item['state']} · {deadline}")
         if item["state"] == "waiting":
             rows.append(
                 [
                     InlineKeyboardButton(
                         translate(language, "cancel_job", ad_id=item["ad_id"]),
                         callback_data=f"job:c:{item['id']}",
+                    )
+                ]
+            )
+        elif (
+            item["state"] == "manual_review"
+            and update.effective_user is not None
+            and item["user_id"] == update.effective_user.id
+        ):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        translate(language, "retry_job", ad_id=item["ad_id"]),
+                        callback_data=f"job:r:{item['id']}",
                     )
                 ]
             )
@@ -710,7 +755,14 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if stored is not None:
             draft_action = stored[1].get("action_id")
             if draft_action:
-                await _actions(context).cancel(str(draft_action), user_id=user.id)
+                cancelled = await _actions(context).cancel(str(draft_action), user_id=user.id)
+                if not cancelled:
+                    state = await _actions(context).status(str(draft_action), user_id=user.id)
+                    if state in {"unknown", "executing"} or state is None:
+                        await _reply(
+                            update, context, "action_reconcile_unknown", action_id=draft_action
+                        )
+                        return
             await delete_draft(_settings(context).database_path, user.id)
     await _reply(update, context, "cancel")
 
@@ -777,6 +829,14 @@ async def _render_ads(
         ads_list = sorted(ads_list, key=lambda ad: ad.created_date or 0, reverse=True)
     page = max(0, min(page, max((len(ads_list) - 1) // 8, 0)))
     text = translate(language, "ads_empty" if not ads_list else "ads_heading", count=len(ads_list))
+    for ad in ads_list[page * 8 : page * 8 + 8]:
+        status = translate(language, f"status_{ad.status}")
+        if status == f"status_{ad.status}":
+            status = ad.status
+        cpm = _display_money(ad.cpm, ad.currency, "cpm")
+        remaining = _display_money(ad.remaining_budget, ad.currency)
+        ctr = f"{100 * ad.ctr:.2f}%" if ad.ctr is not None else "—"
+        text += f"\n\n{ad.title[:80]} · {status}\nCPM: {cpm} | {'باقی‌مانده' if language == 'fa' else 'Remaining'}: {remaining} | CTR: {ctr}"
     await _respond(
         update, context, text, reply_markup=ads_page(ads_list, page, language), edit=edit
     )
@@ -789,7 +849,7 @@ async def _show_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
     except AdsApiError as error:
         await _respond(update, context, _api_error_text(language, error.code), edit=True)
         return
-    text = _ad_text(ad, language)
+    text = _ad_text(ad, language, _settings(context).tz)
     await _respond(
         update,
         context,
@@ -799,15 +859,64 @@ async def _show_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: in
     )
 
 
-def _ad_text(ad: Ad, language: str) -> str:
+def _display_money(value: Decimal | None, currency: str | None, kind: MoneyKind = "amount") -> str:
+    if value is None or not currency:
+        return "—"
+    try:
+        return format_money(value, currency, kind)
+    except ValueError:
+        return f"{value} {currency}"
+
+
+def _target_summary(target: dict[str, Any] | None) -> str:
+    if not target:
+        return "—"
+    parts = []
+    for key, value in target.items():
+        if isinstance(value, list):
+            labels = []
+            for item in value:
+                if isinstance(item, dict):
+                    label = next(
+                        (
+                            item[field]
+                            for field in (
+                                "name",
+                                "title",
+                                "username",
+                                "language_code",
+                                "country_code",
+                                "channel_id",
+                                "bot_id",
+                                "location_id",
+                                "topic_id",
+                            )
+                            if item.get(field) is not None
+                        ),
+                        None,
+                    )
+                    if label is not None:
+                        labels.append(str(label))
+                else:
+                    labels.append(str(item))
+            if labels:
+                parts.append(f"{key}: {', '.join(labels)}")
+        elif value not in (None, False, ""):
+            parts.append(f"{key}: {value}")
+    return "\n".join(parts) or "—"
+
+
+def _ad_text(ad: Ad, language: str, timezone: str = "UTC") -> str:
     status = translate(language, f"status_{ad.status}")
+    if status == f"status_{ad.status}":
+        status = ad.status
     currency = ad.currency or "—"
 
-    def money(value: Decimal | None) -> str:
-        return format_money(value, currency) if value is not None and currency != "—" else "—"
+    def money(value: Decimal | None, kind: MoneyKind = "amount") -> str:
+        return _display_money(value, currency if currency != "—" else None, kind)
 
     ctr = f"{100 * ad.ctr:.2f}%" if ad.ctr is not None else "—"
-    target = json.dumps(ad.target, ensure_ascii=False) if ad.target else "—"
+    target = _target_summary(ad.target)
     schedule = (
         json.dumps(ad.schedule.model_dump(exclude_none=True), ensure_ascii=False)
         if ad.schedule is not None
@@ -820,16 +929,36 @@ def _ad_text(ad: Ad, language: str) -> str:
     )
     website = ad.website_name or "—"
     button = ad.button or "—"
-    start = ad.activate_date if ad.activate_date is not None else "—"
-    end = ad.deactivate_date if ad.deactivate_date is not None else "—"
+
+    def local_date(stamp: int | None) -> str:
+        if stamp is None:
+            return "—"
+        try:
+            return datetime.fromtimestamp(stamp, ZoneInfo(timezone)).strftime("%Y-%m-%d %H:%M %Z")
+        except (ValueError, OSError, OverflowError):
+            return str(stamp)
+
+    start, end = local_date(ad.activate_date), local_date(ad.deactivate_date)
+    media = (
+        ", ".join(
+            name
+            for present, name in (
+                (ad.photo, "photo"),
+                (ad.video, "video"),
+                (ad.website_photo, "website photo"),
+            )
+            if present
+        )
+        or "—"
+    )
     if language == "fa":
         return (
             f"{ad.title}\nشناسه: {ad.ad_id}\nوضعیت: {status}\n\n"
             f"متن: {ad.text or '—'}\nلینک: {ad.promote_url or '—'}\nجایگاه: {ad.placement or '—'}\n"
-            f"نام سایت/دکمه: {website} / {button}\nمخاطب: {target[:800]}\n"
+            f"نام سایت/دکمه: {website} / {button}\nرسانه: {media}\nمخاطب:\n{target[:800]}\n"
             f"زمان‌بندی: {schedule[:500]}\nشروع/پایان: {start} / {end}\n"
-            f"دلیل رد: {decline[:500]}\n\nCPM: {money(ad.cpm)}\nهزینه: {money(ad.spent_budget)}\n"
-            f"باقی‌مانده: {money(ad.remaining_budget)}\nسقف روزانه: {money(ad.daily_budget_limit)}\n"
+            f"دلیل رد: {decline[:500]}\n\nCPM: {money(ad.cpm, 'cpm')}\nهزینه: {money(ad.spent_budget)}\n"
+            f"باقی‌مانده: {money(ad.remaining_budget)}\nهزینهٔ روزانه: {money(ad.daily_spent_budget)}\nسقف روزانه: {money(ad.daily_budget_limit)}\n"
             f"بازدید: {ad.views if ad.views is not None else '—'} | کلیک: {ad.clicks if ad.clicks is not None else '—'} | "
             f"بازشدن: {ad.opens if ad.opens is not None else '—'} | اقدام: {ad.actions if ad.actions is not None else '—'} | CTR: {ctr}\n"
             f"تکرار نمایش: {ad.impression_frequency if ad.impression_frequency is not None else '—'}"
@@ -837,10 +966,10 @@ def _ad_text(ad: Ad, language: str) -> str:
     return (
         f"{ad.title}\nID: {ad.ad_id}\nStatus: {status}\n\nText: {ad.text or '—'}\n"
         f"URL: {ad.promote_url or '—'}\nPlacement: {ad.placement or '—'}\n"
-        f"Website/button: {website} / {button}\nTarget: {target[:800]}\n"
+        f"Website/button: {website} / {button}\nMedia: {media}\nTarget:\n{target[:800]}\n"
         f"Schedule: {schedule[:500]}\nStart/end: {start} / {end}\nDecline reason: {decline[:500]}\n\n"
-        f"CPM: {money(ad.cpm)}\nSpent: {money(ad.spent_budget)}\nRemaining: {money(ad.remaining_budget)}\n"
-        f"Daily cap: {money(ad.daily_budget_limit)}\nViews: {ad.views if ad.views is not None else '—'} | "
+        f"CPM: {money(ad.cpm, 'cpm')}\nSpent: {money(ad.spent_budget)}\nRemaining: {money(ad.remaining_budget)}\n"
+        f"Daily spent: {money(ad.daily_spent_budget)}\nDaily cap: {money(ad.daily_budget_limit)}\nViews: {ad.views if ad.views is not None else '—'} | "
         f"Clicks: {ad.clicks if ad.clicks is not None else '—'} | Opens: {ad.opens if ad.opens is not None else '—'} | "
         f"Actions: {ad.actions if ad.actions is not None else '—'} | CTR: {ctr}\n"
         f"Impression frequency: {ad.impression_frequency if ad.impression_frequency is not None else '—'}"
@@ -1052,6 +1181,15 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             if _role(context) is not UserRole.ADMIN:
                 await _respond(update, context, translate(language, "admin_required"), edit=True)
                 return
+            user = update.effective_user
+            if user is not None:
+                draft = await get_draft(_settings(context).database_path, user.id)
+                if (
+                    draft is not None
+                    and draft[0] == "edit_input"
+                    and draft[1].get("ad_id") == ad_id
+                ):
+                    await delete_draft(_settings(context).database_path, user.id)
             ad = await _ads(context).ad(ad_id)
             await _respond(
                 update,
@@ -1097,68 +1235,23 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         except ValueError:
             await _respond(update, context, _api_error_text(language, "AD_ID_INVALID"), edit=True)
         return
-    if data.startswith("ad:s:"):
+    if data.startswith("ad:s:") or data.startswith("ad:csv:"):
+        parts = data.split(":")
+        if len(parts) not in {3, 4}:
+            return
+        period = parts[3] if len(parts) == 4 else "7d"
+        if period not in PERIODS:
+            return
         try:
-            ad_id = int(data.split(":")[2])
-            now = int(time.time())
-            rows = await _ads(context).ad_stats(ad_id, now - 7 * 86400, now, 86400)
-            totals = {key: 0 for key in ("views", "clicks", "opens", "actions")}
-            spent = Decimal(0)
-            currency = ""
-            daily: list[str] = []
-            for row in rows:
-                for key in totals:
-                    try:
-                        totals[key] += int(str(row.get(key, 0) or 0))
-                    except (TypeError, ValueError):
-                        continue
-                try:
-                    spent += Decimal(str(row.get("spent_budget", 0) or 0))
-                except (InvalidOperation, ValueError):
-                    pass
-                if row.get("currency"):
-                    currency = str(row["currency"])
-                stamp = row.get("from_time")
-                if stamp is not None:
-                    try:
-                        label = datetime.fromtimestamp(
-                            int(str(stamp)), ZoneInfo(_settings(context).tz)
-                        ).strftime("%Y-%m-%d")
-                        daily.append(
-                            f"{label}: {row.get('views', 0)} / {row.get('clicks', 0)}"
-                        )
-                    except (ValueError, TypeError, OSError):
-                        continue
-            if not currency:
-                currency = (await _ads(context).ad(ad_id)).currency or "EUR"
-            ctr = (
-                f"{100 * totals['clicks'] / totals['views']:.2f}%"
-                if totals["views"]
-                else "—"
-            )
-            if language == "fa":
-                text = (
-                    f"آمار ۷ روزهٔ تبلیغ {ad_id}\nبازدید: {totals['views']} | کلیک: {totals['clicks']} "
-                    f"| بازشدن: {totals['opens']} | اقدام: {totals['actions']}\nCTR: {ctr}\n"
-                    f"هزینه: {format_money(spent, currency)}\nمنطقهٔ زمانی: {_settings(context).tz}"
-                )
+            ad_id = int(parts[2])
+            if ad_id <= 0:
+                raise ValueError("Invalid ad id")
+            if parts[1] == "csv":
+                await _send_stats_csv(update, context, ad_id=ad_id, period=period)
             else:
-                text = (
-                    f"7-day stats for ad {ad_id}\nViews: {totals['views']} | Clicks: {totals['clicks']} "
-                    f"| Opens: {totals['opens']} | Actions: {totals['actions']}\nCTR: {ctr}\n"
-                    f"Spent: {format_money(spent, currency)}\nTimezone: {_settings(context).tz}"
-                )
-            if daily:
-                text += "\n\n" + "\n".join(daily[:30])
-            await _respond(
-                update,
-                context,
-                text,
-                edit=True,
-            )
-        except (AdsApiError, ValueError) as error:
-            code = error.code if isinstance(error, AdsApiError) else "AD_ID_INVALID"
-            await _respond(update, context, _api_error_text(language, code), edit=True)
+                await _show_stats(update, context, period, ad_id)
+        except ValueError:
+            await _respond(update, context, _api_error_text(language, "AD_ID_INVALID"), edit=True)
         return
     if data.startswith("ad:tx:"):
         parts = data.split(":")
@@ -1185,7 +1278,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     )
                 navigation = [controls] if controls else []
                 navigation.append(
-                    [InlineKeyboardButton(translate(language, "back"), callback_data=f"ad:v:{ad_id}")]
+                    [
+                        InlineKeyboardButton(
+                            translate(language, "back"), callback_data=f"ad:v:{ad_id}"
+                        )
+                    ]
                 )
                 await _respond(
                     update,
@@ -1197,6 +1294,26 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             except (AdsApiError, ValueError) as error:
                 code = error.code if isinstance(error, AdsApiError) else "AD_ID_INVALID"
                 await _respond(update, context, _api_error_text(language, code), edit=True)
+        return
+    if data.startswith("job:r:"):
+        job_id = data.split(":", 2)[2]
+        user = update.effective_user
+        if user is None or _role(context) is not UserRole.ADMIN:
+            await _respond(update, context, translate(language, "admin_required"), edit=True)
+            return
+        try:
+            queued = await _actions(context).retry_deletion_job(
+                job_id, user_id=user.id, role=UserRole.ADMIN
+            )
+            await _respond(
+                update,
+                context,
+                translate(language, "job_retry_queued" if queued else "job_not_cancelled"),
+                edit=True,
+            )
+        except (AdsApiError, ActionRejected) as error:
+            code = error.code if isinstance(error, AdsApiError) else str(error)
+            await _respond(update, context, _api_error_text(language, code), edit=True)
         return
     if data.startswith("job:c:"):
         job_id = data.split(":", 2)[2]
@@ -1221,10 +1338,6 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if user is None:
             return
         try:
-            result = await _actions(context).execute(
-                action_id, user_id=user.id, role=_role(context) or UserRole.VIEWER
-            )
-            _ads(context).invalidate()
             draft = await get_draft(_settings(context).database_path, user.id)
             is_create = (
                 draft is not None
@@ -1236,13 +1349,14 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 and draft[0] == "edit_preview"
                 and draft[1].get("action_id") == action_id
             )
+            result = await _actions(context).execute(
+                action_id, user_id=user.id, role=_role(context) or UserRole.VIEWER
+            )
+            _ads(context).invalidate()
             if (is_create or is_edit) and result == "done":
-                await delete_draft(_settings(context).database_path, user.id)
                 success_key = "create_done" if is_create else "edit_done"
                 await _respond(update, context, translate(language, success_key), edit=True)
             else:
-                if (is_create or is_edit) and result.startswith("failed:"):
-                    await delete_draft(_settings(context).database_path, user.id)
                 await _respond(
                     update,
                     context,
@@ -1261,7 +1375,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if user is not None:
             cancelled = await _actions(context).cancel(action_id, user_id=user.id)
             draft = await get_draft(_settings(context).database_path, user.id)
-            if draft is not None and draft[1].get("action_id") == action_id:
+            if cancelled and draft is not None and draft[1].get("action_id") == action_id:
                 await delete_draft(_settings(context).database_path, user.id)
         _user_data(context).pop("confirm_action_id", None)
         await _respond(
@@ -1285,23 +1399,121 @@ async def wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
     step, values = stored
     language = _language(context)
     action_id = str(values.get("action_id", ""))
+    if data.startswith("wiz:aud:") and step == "target_json":
+        await _audience_callback(update, context, data, values)
+        return
+    if data.startswith("wiz:week:") and step == "schedule":
+        await _weekly_schedule_callback(update, context, data, values)
+        return
+    if data.startswith("wiz:site:") and step == "website_info":
+        info = values.get("website_info")
+        if not isinstance(info, dict):
+            info = {}
+            values["website_info"] = info
+        action = data.removeprefix("wiz:site:")
+        host = (urlsplit(str(values.get("promote_url", ""))).hostname or "").lower()
+        external = host not in {"t.me", "telegram.me", "www.t.me"}
+        if action.startswith("b:"):
+            button = action[2:]
+            if not external:
+                await _respond(
+                    update,
+                    context,
+                    translate(language, "wizard_website_upload"),
+                    reply_markup=website_menu(language, None),
+                    edit=True,
+                )
+                return
+            if button == "default":
+                info.pop("button", None)
+            elif button in BUTTON_TYPES:
+                info["button"] = button
+            else:
+                return
+            await save_draft(config.database_path, user.id, step, values)
+            await _wizard_prompt(update, context, step, edit=True, data=values)
+            return
+        if action == "done":
+            if external and not info.get("website_name"):
+                await _respond(
+                    update,
+                    context,
+                    translate(language, "wizard_website_required"),
+                    reply_markup=website_menu(language, info.get("button")),
+                    edit=True,
+                )
+                return
+            if not external:
+                values.pop("website_info", None)
+            await _advance_wizard(update, context, values, "media", edit=True)
+            return
+    if data.startswith("wiz:adv:") and step == "advanced":
+        advanced = values.get("advanced")
+        if not isinstance(advanced, dict):
+            advanced = {}
+            values["advanced"] = advanced
+        action = data.removeprefix("wiz:adv:")
+        if action == "done":
+            values.pop("advanced_input", None)
+            await _advance_wizard(update, context, values, "preview", edit=True)
+            return
+        if action == "info":
+            values["advanced_input"] = True
+        elif action == "clear":
+            advanced.pop("additional_info", None)
+            values.pop("advanced_input", None)
+        elif action == "pic":
+            advanced["show_userpic"] = not bool(advanced.get("show_userpic", False))
+            values.pop("advanced_input", None)
+        elif action.startswith("f:") and action[2:] in {"1", "2", "3", "4"}:
+            advanced["impression_frequency"] = int(action[2:])
+            values.pop("advanced_input", None)
+        else:
+            return
+        await save_draft(config.database_path, user.id, step, values)
+        await _wizard_prompt(update, context, step, edit=True, data=values)
+        return
     if data == "wiz:cancel":
         if action_id:
-            await _actions(context).cancel(action_id, user_id=user.id)
+            cancelled = await _actions(context).cancel(action_id, user_id=user.id)
+            if not cancelled:
+                state = await _actions(context).status(action_id, user_id=user.id)
+                if state in {"unknown", "executing"} or state is None:
+                    await _respond(
+                        update,
+                        context,
+                        translate(language, "action_reconcile_unknown", action_id=action_id),
+                        edit=True,
+                    )
+                    return
         await delete_draft(config.database_path, user.id)
         _user_data(context).pop("budget_ad_id", None)
         await _respond(update, context, translate(language, "cancel"), edit=True)
         return
     if data == "wiz:back":
+        values.pop("audience_input", None)
+        values.pop("audience_catalog", None)
+        values.pop("schedule_editor", None)
+        values.pop("advanced_input", None)
         if step == "preview" and action_id:
-            await _actions(context).cancel(action_id, user_id=user.id)
+            cancelled = await _actions(context).cancel(action_id, user_id=user.id)
+            if not cancelled:
+                state = await _actions(context).status(action_id, user_id=user.id)
+                if state in {"unknown", "executing"} or state is None:
+                    await _respond(
+                        update,
+                        context,
+                        translate(language, "action_reconcile_unknown", action_id=action_id),
+                        edit=True,
+                    )
+                    return
             values.pop("action_id", None)
         try:
-            previous = _WIZARD_ORDER[max(0, _WIZARD_ORDER.index(step) - 1)]
+            previous_step = _WIZARD_ORDER[max(0, _WIZARD_ORDER.index(step) - 1)]
         except ValueError:
-            previous = "title"
-        await save_draft(config.database_path, user.id, previous, values)
-        await _wizard_prompt(update, context, previous, edit=True, data=values)
+            previous_step = "title"
+        await save_draft(config.database_path, user.id, previous_step, values)
+        await _wizard_prompt(update, context, previous_step, edit=True, data=values)
         return
     if data == "wiz:skip":
         if step not in {
@@ -1325,6 +1537,12 @@ async def wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
                     update, context, translate(language, "wizard_website_required"), edit=True
                 )
                 return
+            values.pop("website_info", None)
+        elif step == "schedule":
+            previous = values.get("schedule_params")
+            if isinstance(previous, dict):
+                previous.pop("schedule", None)
+            values.pop("schedule_editor", None)
         if step == "media":
             values.pop("media_upload_type", None)
         next_step = {
@@ -1424,8 +1642,43 @@ async def wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
         return
     if data.startswith("wiz:schedule:") and step == "schedule":
         choice = data.rsplit(":", 1)[1]
+        if choice == "custom":
+            try:
+                offset = datetime.now(ZoneInfo(config.tz)).utcoffset()
+                if offset is None:
+                    raise ValueError("Timezone offset unavailable")
+                previous = values.get("schedule_params", {})
+                previous_schedule = previous.get("schedule") if isinstance(previous, dict) else None
+                schedule = (
+                    Schedule.model_validate(previous_schedule)
+                    if isinstance(previous_schedule, dict)
+                    else Schedule.every_day(range(24), timezone=int(offset.total_seconds()))
+                )
+            except (KeyError, ValueError, ValidationError) as error:
+                await _respond(
+                    update,
+                    context,
+                    translate(language, "wizard_schedule_error", detail=str(error)),
+                    reply_markup=wizard_choices("schedule", language),
+                    edit=True,
+                )
+                return
+            values["schedule_editor"] = {
+                "masks": schedule.week_hours_mask,
+                "day": 0,
+                "viewer_timezone": schedule.use_viewer_timezone,
+                "timezone": schedule.timezone
+                if schedule.timezone is not None
+                else int(offset.total_seconds()),
+            }
+            await save_draft(config.database_path, user.id, "schedule", values)
+            await _show_weekly_schedule(update, context, values, edit=True)
+            return
+        values.pop("schedule_editor", None)
         if choice == "always":
-            values.pop("schedule_params", None)
+            previous = values.get("schedule_params", {})
+            if isinstance(previous, dict):
+                previous.pop("schedule", None)
         elif choice in {"day", "evening"}:
             start, end = (9, 18) if choice == "day" else (18, 24)
             try:
@@ -1436,7 +1689,11 @@ async def wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
                 schedule = Schedule.every_day(
                     range(start, end), timezone=int(offset.total_seconds())
                 )
-                values["schedule_params"] = {"schedule": schedule.to_wire()}
+                previous = values.get("schedule_params", {})
+                if not isinstance(previous, dict):
+                    previous = {}
+                previous["schedule"] = schedule.to_wire()
+                values["schedule_params"] = previous
             except (KeyError, ValueError) as error:
                 await _respond(
                     update,
@@ -1453,6 +1710,97 @@ async def wizard_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
     await _respond(update, context, translate(language, "wizard_expired"), edit=True)
 
 
+async def _show_weekly_schedule(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, data: dict[str, Any], *, edit: bool
+) -> None:
+    editor = data["schedule_editor"]
+    masks, day = editor["masks"], int(editor["day"])
+    language = _language(context)
+    text = (
+        "روز و ساعت‌های نمایش را انتخاب کنید. اگر همهٔ ساعت‌ها در همهٔ روزها خاموش باشند، تبلیغ همیشه نمایش داده می‌شود."
+        if language == "fa"
+        else "Choose days and hours. If every hour is off, the ad is shown at any time."
+    )
+    await _respond(
+        update,
+        context,
+        text,
+        reply_markup=weekly_schedule_menu(
+            masks,
+            day,
+            language,
+            viewer_timezone=bool(editor.get("viewer_timezone")),
+            allow_viewer=data.get("target_type") == "users",
+        ),
+        edit=edit,
+    )
+
+
+async def _weekly_schedule_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, callback: str, data: dict[str, Any]
+) -> None:
+    user = update.effective_user
+    editor = data.get("schedule_editor")
+    if user is None or not isinstance(editor, dict):
+        return
+    masks = editor.get("masks")
+    day = editor.get("day")
+    if (
+        not isinstance(masks, list)
+        or len(masks) != 7
+        or not isinstance(day, int)
+        or not 0 <= day < 7
+        or any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 2**24 for v in masks)
+    ):
+        return
+    action = callback.removeprefix("wiz:week:")
+    if action == "back":
+        data.pop("schedule_editor", None)
+        await save_draft(_settings(context).database_path, user.id, "schedule", data)
+        await _wizard_prompt(update, context, "schedule", edit=True, data=data)
+        return
+    if action == "done":
+        try:
+            viewer = bool(editor.get("viewer_timezone")) and data.get("target_type") == "users"
+            schedule = Schedule(
+                week_hours_mask=masks,
+                timezone=None if viewer else editor["timezone"],
+                use_viewer_timezone=viewer,
+            )
+        except (ValueError, KeyError) as error:
+            await _respond(
+                update,
+                context,
+                translate(_language(context), "wizard_schedule_error", detail=str(error)),
+                edit=True,
+            )
+            return
+        previous = data.get("schedule_params", {})
+        if not isinstance(previous, dict):
+            previous = {}
+        previous["schedule"] = schedule.to_wire()
+        data["schedule_params"] = previous
+        data.pop("schedule_editor", None)
+        await _advance_wizard(update, context, data, "advanced", edit=True)
+        return
+    if action.startswith("d:") and action[2:].isdigit() and 0 <= int(action[2:]) < 7:
+        editor["day"] = int(action[2:])
+    elif action.startswith("h:") and action[2:].isdigit() and 0 <= int(action[2:]) < 24:
+        masks[day] ^= 1 << int(action[2:])
+    elif action == "all":
+        masks[day] = (1 << 24) - 1
+    elif action == "clear":
+        masks[day] = 0
+    elif action == "copy":
+        editor["masks"] = [masks[day]] * 7
+    elif action == "tz" and data.get("target_type") == "users":
+        editor["viewer_timezone"] = not bool(editor.get("viewer_timezone"))
+    else:
+        return
+    await save_draft(_settings(context).database_path, user.id, "schedule", data)
+    await _show_weekly_schedule(update, context, data, edit=True)
+
+
 async def _receive_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     user = update.effective_user
     message = update.effective_message
@@ -1462,6 +1810,54 @@ async def _receive_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if stored is None:
         return False
     step, data = stored
+    if step == "target_json" and isinstance(data.get("audience_input"), str):
+        code = str(data["audience_input"])
+        if code not in fields_for(str(data.get("target_type", ""))):
+            data.pop("audience_input", None)
+            await save_draft(_settings(context).database_path, user.id, step, data)
+            await _wizard_prompt(update, context, step, data=data)
+            return True
+        if code == "loc":
+            target = _audience_work(data)
+            countries = target.get("country_codes", [])
+            if not isinstance(countries, list) or len(countries) != 1:
+                await _respond(
+                    update,
+                    context,
+                    "یک کشور انتخاب کنید."
+                    if _language(context) == "fa"
+                    else "Select exactly one country.",
+                )
+                return True
+            try:
+                items = await _ads(context).target_locations(
+                    str(countries[0]), message.text.strip()
+                )
+            except AdsApiError as error:
+                await _respond(
+                    update,
+                    context,
+                    translate(_language(context), "wizard_invalid", detail=error.code),
+                )
+                return True
+            data.pop("audience_input", None)
+            data["audience_catalog"] = {"code": code, "items": items, "page": 0}
+            await save_draft(_settings(context).database_path, user.id, step, data)
+            await _show_audience_catalog(update, context, data, edit=False)
+            return True
+        try:
+            parsed = parse_field_value(code, message.text.strip())
+        except ValueError as error:
+            await _respond(
+                update, context, translate(_language(context), "wizard_invalid", detail=str(error))
+            )
+            return True
+        target = _audience_work(data)
+        target[FIELDS[code][0]] = parsed
+        data.pop("audience_input", None)
+        await save_draft(_settings(context).database_path, user.id, step, data)
+        await _wizard_prompt(update, context, step, data=data)
+        return True
     if step in {"target_type", "placement", "preview"}:
         await _wizard_prompt(update, context, step, data=data)
         return True
@@ -1470,6 +1866,45 @@ async def _receive_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return True
     raw = message.text.strip()
     language = _language(context)
+    if (
+        step == "website_info"
+        and not raw.startswith("{")
+        and raw not in {"-", "skip", "رد", "رد کردن"}
+    ):
+        if not 1 <= len(raw) <= 40:
+            await _respond(
+                update,
+                context,
+                translate(language, "wizard_invalid", detail="Website name: 1–40 characters"),
+            )
+            return True
+        info = data.get("website_info")
+        if not isinstance(info, dict):
+            info = {}
+            data["website_info"] = info
+        info["website_name"] = raw
+        await save_draft(_settings(context).database_path, user.id, step, data)
+        await _wizard_prompt(update, context, step, data=data)
+        return True
+    if step == "advanced" and data.get("advanced_input"):
+        if len(raw) > 64:
+            await _respond(
+                update,
+                context,
+                translate(
+                    language, "wizard_invalid", detail="Additional info: up to 64 characters"
+                ),
+            )
+            return True
+        advanced = data.get("advanced")
+        if not isinstance(advanced, dict):
+            advanced = {}
+            data["advanced"] = advanced
+        advanced["additional_info"] = "" if raw == "-" else raw
+        data.pop("advanced_input", None)
+        await save_draft(_settings(context).database_path, user.id, step, data)
+        await _wizard_prompt(update, context, step, data=data)
+        return True
     try:
         next_step = await _apply_wizard_value(step, raw, data, context)
     except (ValueError, ValidationError, json.JSONDecodeError, AdsApiError) as error:
@@ -1481,6 +1916,213 @@ async def _receive_wizard(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     return True
 
 
+def _audience_work(data: dict[str, Any]) -> dict[str, Any]:
+    target_type = str(data.get("target_type", ""))
+    target = data.get("audience_work")
+    if not isinstance(target, dict) or target.get("type") != target_type:
+        existing = data.get("target")
+        target = (
+            dict(existing)
+            if isinstance(existing, dict) and existing.get("type") == target_type
+            else {"type": target_type}
+        )
+        data["audience_work"] = target
+    return target
+
+
+async def _audience_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, callback: str, data: dict[str, Any]
+) -> None:
+    user = update.effective_user
+    if user is None:
+        return
+    language = _language(context)
+    target = _audience_work(data)
+    database = _settings(context).database_path
+    action = callback.removeprefix("wiz:aud:")
+    if action == "menu":
+        data.pop("audience_input", None)
+        data.pop("audience_catalog", None)
+        await save_draft(database, user.id, "target_json", data)
+        await _wizard_prompt(update, context, "target_json", edit=True, data=data)
+        return
+    if action == "done":
+        try:
+            validated = cast(AdTarget, TypeAdapter(cast(Any, AdTarget)).validate_python(target))
+            normalized = validated.model_dump(mode="json")
+            await _resolve_target_usernames(normalized, context)
+        except (ValueError, ValidationError, AdsApiError) as error:
+            detail = error.code if isinstance(error, AdsApiError) else str(error)
+            await _respond(
+                update,
+                context,
+                translate(language, "wizard_invalid", detail=detail),
+                reply_markup=audience_menu(target, language),
+                edit=True,
+            )
+            return
+        data["target"] = normalized
+        data.pop("audience_input", None)
+        data.pop("audience_catalog", None)
+        await _advance_wizard(
+            update,
+            context,
+            data,
+            "promote_url" if validated.type == "search" else "text",
+            edit=True,
+        )
+        return
+    if action.startswith("f:"):
+        code = action[2:]
+        if code not in fields_for(str(target.get("type", ""))):
+            return
+        field, fa, en, kind = FIELDS[code]
+        if kind == "bool":
+            data.pop("audience_input", None)
+            data.pop("audience_catalog", None)
+            target[field] = not bool(target.get(field, False))
+            await save_draft(database, user.id, "target_json", data)
+            await _wizard_prompt(update, context, "target_json", edit=True, data=data)
+            return
+        if kind == "catalog":
+            try:
+                items = await _ads(context).target_catalog(CATALOGS[code][0])
+            except AdsApiError as error:
+                await _respond(
+                    update,
+                    context,
+                    translate(language, "wizard_invalid", detail=error.code),
+                    reply_markup=audience_menu(target, language),
+                    edit=True,
+                )
+                return
+            data["audience_catalog"] = {"code": code, "items": items, "page": 0}
+            data.pop("audience_input", None)
+            await save_draft(database, user.id, "target_json", data)
+            await _show_audience_catalog(update, context, data)
+            return
+        if kind == "location":
+            countries = target.get("country_codes", [])
+            if not isinstance(countries, list) or len(countries) != 1:
+                await _respond(
+                    update,
+                    context,
+                    "ابتدا دقیقاً یک کشور انتخاب کنید."
+                    if language == "fa"
+                    else "First select exactly one country.",
+                    reply_markup=audience_menu(target, language),
+                    edit=True,
+                )
+                return
+            data["audience_input"] = code
+            data.pop("audience_catalog", None)
+            await save_draft(database, user.id, "target_json", data)
+            await _respond(
+                update,
+                context,
+                "نام شهر یا منطقه را برای جست‌وجو بفرستید."
+                if language == "fa"
+                else "Send a city or region to search.",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "بازگشت" if language == "fa" else "Back",
+                                callback_data="wiz:aud:menu",
+                            )
+                        ]
+                    ]
+                ),
+                edit=True,
+            )
+            return
+        data["audience_input"] = code
+        data.pop("audience_catalog", None)
+        await save_draft(database, user.id, "target_json", data)
+        hint = (
+            "مقادیر را با ویرگول یا خط جدا کنید؛ برای پاک‌کردن - بفرستید."
+            if language == "fa"
+            else "Send comma- or newline-separated values; send - to clear."
+        )
+        if kind == "peers":
+            hint += " @username"
+        if kind == "device":
+            hint += " ios / android / mobile / desktop"
+        await _respond(
+            update,
+            context,
+            f"{fa if language == 'fa' else en}\n{hint}",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "بازگشت" if language == "fa" else "Back", callback_data="wiz:aud:menu"
+                        )
+                    ]
+                ]
+            ),
+            edit=True,
+        )
+        return
+    catalog = data.get("audience_catalog")
+    if not isinstance(catalog, dict) or catalog.get("code") not in fields_for(
+        str(target.get("type", ""))
+    ):
+        return
+    code = str(catalog["code"])
+    catalog_items = catalog.get("items")
+    if code not in CATALOGS or not isinstance(catalog_items, list):
+        return
+    if action.startswith("p:") and action[2:].isdigit():
+        page = int(action[2:])
+        if page > max(0, (len(catalog_items) - 1) // 8):
+            return
+        catalog["page"] = page
+    elif action.startswith("i:") and action[2:].isdigit():
+        index = int(action[2:])
+        page = int(catalog.get("page", 0))
+        if index < page * 8 or index >= min(len(catalog_items), (page + 1) * 8):
+            return
+        field = FIELDS[code][0]
+        selected = target.setdefault(field, [])
+        if not isinstance(selected, list) or not isinstance(catalog_items[index], dict):
+            return
+        identifier = catalog_items[index]["id"]
+        if identifier in selected:
+            selected.remove(identifier)
+        else:
+            selected.append(identifier)
+        if code == "country":
+            target.pop("location_ids", None)
+    else:
+        return
+    await save_draft(database, user.id, "target_json", data)
+    await _show_audience_catalog(update, context, data)
+
+
+async def _show_audience_catalog(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, data: dict[str, Any], *, edit: bool = True
+) -> None:
+    catalog = data["audience_catalog"]
+    code = catalog["code"]
+    target = _audience_work(data)
+    selected = target.get(FIELDS[code][0], [])
+    language = _language(context)
+    label = FIELDS[code][1 if language == "fa" else 2]
+    await _respond(
+        update,
+        context,
+        label,
+        reply_markup=catalog_menu(
+            catalog["items"],
+            selected if isinstance(selected, list) else [],
+            int(catalog.get("page", 0)),
+            language,
+        ),
+        edit=edit,
+    )
+
+
 _EDIT_FIELDS = {
     "title": ("عنوان", "Title"),
     "text": ("متن تبلیغ", "Ad text"),
@@ -1490,6 +2132,14 @@ _EDIT_FIELDS = {
     "impression_frequency": ("تعداد نمایش روزانه برای هر کاربر", "Daily impressions per user"),
     "show_userpic": ("نمایش تصویر کاربر", "Show user picture"),
     "additional_info": ("اطلاعات تکمیلی", "Additional info"),
+    "website_name": ("نام سایت", "Website name"),
+    "button": ("دکمه", "Button"),
+    "photo_id": ("عکس تبلیغ", "Ad photo"),
+    "video_id": ("ویدئوی تبلیغ", "Ad video"),
+    "website_photo_id": ("عکس سایت", "Website photo"),
+    "schedule": ("زمان‌بندی", "Schedule"),
+    "activate_date": ("تاریخ شروع", "Activation date"),
+    "deactivate_date": ("تاریخ پایان", "Deactivation date"),
 }
 
 
@@ -1522,7 +2172,14 @@ async def _begin_edit(
             update, context, _api_error_text(language, "ADDITIONAL_INFO_LOCKED"), edit=True
         )
         return
-    before = getattr(ad, field)
+    media_field = {
+        "photo_id": "photo",
+        "video_id": "video",
+        "website_photo_id": "website_photo",
+    }.get(field)
+    before = getattr(ad, media_field or field)
+    if media_field and before is not None:
+        before = getattr(before, "photo_id" if field != "video_id" else "video_id", None)
     before_text = (
         format(before, "f")
         if isinstance(before, Decimal)
@@ -1539,6 +2196,18 @@ async def _begin_edit(
     await save_draft(_settings(context).database_path, user.id, "edit_input", data)
     label = _EDIT_FIELDS[field][0 if language == "fa" else 1]
     prompt = translate(language, "edit_enter_value", field=label, current=before_text)
+    if media_field:
+        prompt += "\n" + (
+            "فایل را به صورت document بفرستید."
+            if language == "fa"
+            else "Send the file as a document."
+        )
+    elif field == "schedule":
+        prompt += '\n{"week_hours_mask":[511,511,511,511,511,0,0],"timezone":12600} / false'
+    elif field in {"activate_date", "deactivate_date"}:
+        prompt += "\nUnix timestamp"
+    elif field == "button":
+        prompt += "\nsubscribe / view / read / learn_more / download / open / sign_up / buy / order / play / try / leave_request / -"
     await _respond(
         update, context, prompt, reply_markup=edit_input_controls(ad_id, language), edit=True
     )
@@ -1556,10 +2225,37 @@ async def _receive_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
     language = _language(context)
     field = str(values["field"])
     raw = message.text.strip()
+    if field in {"photo_id", "video_id", "website_photo_id"}:
+        await _respond(
+            update,
+            context,
+            "فایل را به صورت document بفرستید."
+            if language == "fa"
+            else "Send the file as a document.",
+        )
+        return True
     try:
-        changes: dict[str, Any] = {
-            field: _parse_edit_value(field, raw, str(values["currency"]), context)
-        }
+        value = _parse_edit_value(field, raw, str(values["currency"]), context)
+    except (ValueError, json.JSONDecodeError) as error:
+        await _reply(update, context, "wizard_invalid", detail=str(error))
+        return True
+    await _prepare_edit_preview(update, context, values, field, value)
+    return True
+
+
+async def _prepare_edit_preview(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    values: dict[str, Any],
+    field: str,
+    value: Any,
+) -> None:
+    user = update.effective_user
+    if user is None:
+        return
+    language = _language(context)
+    try:
+        changes: dict[str, Any] = {field: value}
         ad = await _ads(context).ad(int(str(values["ad_id"])))
         action_id = await _actions(context).prepare_edit(
             user_id=user.id,
@@ -1571,7 +2267,7 @@ async def _receive_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
     except (ValueError, AdsApiError, ActionRejected) as error:
         code = error.code if isinstance(error, AdsApiError) else str(error)
         await _reply(update, context, "wizard_invalid", detail=_translate_api_code(language, code))
-        return True
+        return
     after_value = changes[field]
     after_text = format(after_value, "f") if isinstance(after_value, Decimal) else str(after_value)
     preview = {
@@ -1594,7 +2290,6 @@ async def _receive_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
         warning=warning,
     )
     await _respond(update, context, text, reply_markup=action_confirmation(action_id, language))
-    return True
 
 
 def _parse_edit_value(
@@ -1638,6 +2333,19 @@ def _parse_edit_value(
         if len(raw) > 64:
             raise ValueError("حداکثر ۶۴ نویسه")
         return raw
+    if field == "website_name":
+        if not 1 <= len(raw) <= 40:
+            raise ValueError("Website name must contain 1–40 characters")
+        return raw
+    if field == "button":
+        return "" if raw == "-" else raw
+    if field == "schedule":
+        value = json.loads(raw)
+        if value is False:
+            return False
+        return Schedule.model_validate(value).to_wire()
+    if field in {"activate_date", "deactivate_date"}:
+        return int(raw.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")))
     raise ValueError("فیلد پشتیبانی نمی‌شود")
 
 
@@ -1696,6 +2404,7 @@ async def _receive_delete(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             ad=ad,
             typed_ad_id=raw,
         )
+        _ads(context).invalidate()
     except (AdsApiError, ActionRejected) as error:
         code = error.code if isinstance(error, AdsApiError) else str(error)
         await _reply(update, context, "action_error", detail=_translate_api_code(language, code))
@@ -1736,6 +2445,8 @@ async def _apply_wizard_value(
             website_info = data.get("website_info")
             if isinstance(website_info, dict):
                 website_info.pop("website_photo_id", None)
+            if (parsed.hostname or "").lower() in {"t.me", "telegram.me", "www.t.me"}:
+                data.pop("website_info", None)
         data["promote_url"] = raw
         return "website_info"
     if step == "website_info":
@@ -1749,26 +2460,10 @@ async def _apply_wizard_value(
                 not isinstance(website_name, str) or not 1 <= len(website_name) <= 40
             ):
                 raise ValueError("نام سایت باید ۱ تا ۴۰ نویسه باشد")
-            allowed_buttons = {
-                "subscribe",
-                "view",
-                "read",
-                "learn_more",
-                "download",
-                "open",
-                "sign_up",
-                "buy",
-                "order",
-                "play",
-                "try",
-                "leave_request",
-            }
-            if button is not None and button not in allowed_buttons:
+            if button is not None and button not in BUTTON_TYPES:
                 raise ValueError("نوع دکمهٔ سایت معتبر نیست")
             data["website_info"] = {
-                key: value
-                for key, value in value.items()
-                if key in {"website_name", "button"}
+                key: value for key, value in value.items() if key in {"website_name", "button"}
             }
         else:
             host = urlsplit(str(data.get("promote_url", ""))).hostname or ""
@@ -1883,7 +2578,14 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
         return
     config = _settings(context)
     stored = await get_draft(config.database_path, user.id)
-    if stored is None or stored[0] != "media":
+    media_edit_fields = {
+        "photo_id": "photo",
+        "video_id": "video",
+        "website_photo_id": "website_photo",
+    }
+    edit_field = str(stored[1].get("field", "")) if stored and stored[0] == "edit_input" else ""
+    editing_media = edit_field in media_edit_fields
+    if stored is None or (stored[0] != "media" and not editing_media):
         await _reply(update, context, "help")
         return
     language = _language(context)
@@ -1893,13 +2595,20 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
     if config.read_only:
         await _reply(update, context, "read_only")
         return
-    raw_kind = stored[1].get("media_upload_type")
+    controls = (
+        edit_input_controls(int(str(stored[1]["ad_id"])), language)
+        if editing_media
+        else wizard_choices("media", language)
+    )
+    raw_kind = (
+        media_edit_fields[edit_field] if editing_media else stored[1].get("media_upload_type")
+    )
     if raw_kind not in {"photo", "video", "website_photo"}:
         await _respond(
             update,
             context,
             translate(language, "wizard_media_choose"),
-            reply_markup=wizard_choices("media", language),
+            reply_markup=controls,
         )
         return
     kind = cast(MediaKind, raw_kind)
@@ -1909,7 +2618,7 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
             update,
             context,
             translate(language, "wizard_media_document"),
-            reply_markup=wizard_choices("media", language),
+            reply_markup=controls,
         )
         return
     if document.file_size is not None and document.file_size > max_media_bytes(kind):
@@ -1917,18 +2626,18 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
             update,
             context,
             translate(language, "error_MEDIA_SIZE_INVALID"),
-            reply_markup=wizard_choices("media", language),
+            reply_markup=controls,
         )
         return
     media_params = stored[1].get("media_params", {})
-    if kind in {"photo", "video"} and isinstance(media_params, dict):
+    if not editing_media and kind in {"photo", "video"} and isinstance(media_params, dict):
         other_key = "video_id" if kind == "photo" else "photo_id"
         if media_params.get(other_key):
             await _respond(
                 update,
                 context,
                 translate(language, "wizard_media_conflict"),
-                reply_markup=wizard_choices("media", language),
+                reply_markup=controls,
             )
             return
     try:
@@ -1956,7 +2665,7 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
             update,
             context,
             translate(language, f"error_{error.code}"),
-            reply_markup=wizard_choices("media", language),
+            reply_markup=controls,
         )
         return
     except (TelegramError, OSError):
@@ -1964,7 +2673,7 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
             update,
             context,
             translate(language, "wizard_media_download_failed"),
-            reply_markup=wizard_choices("media", language),
+            reply_markup=controls,
         )
         return
     except (AdsApiError, ActionRejected) as error:
@@ -1973,11 +2682,14 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
             update,
             context,
             _api_error_text(language, code),
-            reply_markup=wizard_choices("media", language),
+            reply_markup=controls,
         )
         return
 
     values = stored[1]
+    if editing_media:
+        await _prepare_edit_preview(update, context, values, edit_field, media_id)
+        return
     values.pop("media_upload_type", None)
     if kind == "website_photo":
         website_info = values.get("website_info")
@@ -1995,7 +2707,7 @@ async def unsupported_attachment(update: Update, context: ContextTypes.DEFAULT_T
         update,
         context,
         translate(language, "wizard_media_uploaded", kind=translate(language, f"media_{kind}")),
-        reply_markup=wizard_choices("media", language),
+        reply_markup=controls,
     )
 
 

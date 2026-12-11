@@ -7,22 +7,21 @@ local state in SQLite and runs in Docker.
 
 ## API status
 
-The official `https://ads.telegram.org/docs/api` URL redirects to the public Ads page,
-and `/account/api` redirects to account sign-in. The current HTTP contract follows section 4 of `plan.md` and the
-unofficial [TeleAd](https://github.com/Elimeshi1/TeleAd) guide. TeleAd is not an official
-Telegram source and is not an application dependency. Unverified assumptions are listed
-in [docs/API_ASSUMPTIONS.md](docs/API_ASSUMPTIONS.md).
+The supplied saved official API documentation has been used to check the HTTP contract
+and upload methods. Live behavior has not yet been verified against a test account.
+Remaining assumptions are listed in [docs/API_ASSUMPTIONS.md](docs/API_ASSUMPTIONS.md).
+The saved HTML can include account-specific page data, so it is excluded from Git and
+the Docker build context.
 
-`READ_ONLY=true` is the default. Keep it enabled until the method names and fields have
-been checked against official documentation and a test account. The repository contains
-no real account fixtures or tokens.
+`READ_ONLY=true` is the default. Keep it enabled until the integration has been checked
+against a test account. The repository contains no real account fixtures or tokens.
 
 ## Features
 
 - Admin and viewer roles; private chats only; unknown users receive no reply
 - `/start` dashboard with balance, spend, and active-ad count
 - `/ads` search, filtering, sorting, pagination, and ad details
-- Per-ad stats and transaction listing
+- Per-ad stats and UTF-8 BOM CSV for 24 hours, 7 days, or 30 days, and transaction listing
 - `/stats` for 24 hours, 7 days, or 30 days, with Excel-friendly UTF-8 BOM CSV
 - `/new` draft wizard for four target types, custom schedules, money validation, and confirmation
 - Copy an ad into a paused, zero-budget draft
@@ -31,12 +30,11 @@ no real account fixtures or tokens.
 - Budget and status alerts, daily reports, and persistent background jobs
 - Non-root Docker image, read-only filesystem, persistent SQLite volume, and healthcheck
 
-The media wizard, document-based file intake, and local photo/video validation are
-implemented. The multipart field and upload response shape remain assumptions; keep the
-default `READ_ONLY=true` until the official Telegram Ads reference is available and these
-endpoints can be checked. Interactive target catalogs are not implemented yet. Target
-details in the creation wizard are entered as JSON; `@channel` and `@bot` values are
-resolved before the draft is prepared.
+The media wizard accepts documents and validates photos and videos locally. Upload field
+names and response shapes were checked against the supplied saved official documentation;
+live account validation is still required. Audience selection includes interactive language,
+country and topic catalogs, location search, and username resolution. The weekly schedule
+can be selected using day and hour buttons.
 
 ## Run with Docker
 
